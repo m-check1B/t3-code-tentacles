@@ -1301,3 +1301,119 @@ test("shared prose controls (contractions, possessives, quoted values) keep fail
     assert.equal(out.result.failureDetail, expected, JSON.stringify(raw));
   }
 });
+
+test("native-V2 turnResult and threadEvents reuse cached project roots, avoid double thread reads, and coalesce identical polls", async () => {
+  const threadId = "a26c1756-21e5-41c2-b84c-647179eaab40";
+  const projectId = "8d244755-0634-4c92-bf3c-2823625bc1f5";
+  const messageId = "b21f4857-e142-5acc-ad21-ce5e0a2712f1";
+  const turnCommandId = "cmd-fast-path-1";
+  const directory = temporaryDirectory("pair-fast-path-events");
+  let shellCalls = 0;
+  let threadDetailCalls = 0;
+  let threadCalls = 0;
+  const v2Detail = {
+    snapshotSequence: 10,
+    projection: {
+      thread: {
+        id: threadId,
+        projectId,
+        title: "Fast path thread",
+        worktreePath: null,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        modelSelection: { provider: "antigravity", instanceId: "antigravity", model: "gemini-4-neon" },
+        createdAt: "2026-11-29T20:00:00.000Z",
+        updatedAt: "2026-11-29T20:01:00.000Z",
+      },
+      runs: [
+        {
+          id: "run:thread:a26c1756-21e5-41c2-b84c-647179eaab40:ordinal:1",
+          ordinal: 1,
+          status: "running",
+          userMessageId: messageId,
+          providerInstanceId: "antigravity",
+          modelSelection: { provider: "antigravity", instanceId: "antigravity", model: "gemini-4-neon" },
+        },
+      ],
+      messages: [
+        { id: messageId, role: "user", text: "hi", createdAt: "2026-11-29T20:00:01.000Z" },
+      ],
+      turnItems: [],
+      checkpoints: [],
+      runtimeRequests: [],
+    },
+  };
+  const client = {
+    turnResultSource: "native-v2",
+    protocol: async () => 2,
+    talkCapabilities: async () => ({ talkTurnResult: "v1" }),
+    shell: async () => {
+      shellCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        projects: [{ id: projectId, workspaceRoot: "/synthetic/bot-workspace" }],
+        threads: [],
+      };
+    },
+    request: async (pathname) => {
+      assert.equal(pathname, `/api/orchestration/threads/${threadId}`);
+      threadDetailCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return v2Detail;
+    },
+    thread: async (id) => {
+      assert.equal(id, threadId);
+      threadCalls += 1;
+      return {
+        thread: {
+          id: threadId,
+          projectId,
+          worktreePath: null,
+          messages: [{ id: messageId, role: "user", text: "hi", createdAt: "2026-11-29T20:00:01.000Z" }],
+          activities: [],
+          checkpoints: [],
+          session: { status: "running" },
+        },
+      };
+    },
+  };
+  const adapter = new LoopbackRuntimeAdapter({
+    client,
+    allowedWorkspaces: ["/synthetic/bot-workspace"],
+    threadEventsDirectory: directory,
+  });
+
+  // 1. Three concurrent identical turn-result polls coalesce into ONE thread read + ONE shell read.
+  const tuple = { threadId, messageId, turnCommandId };
+  const [a, b, c] = await Promise.all([
+    adapter.turnResult(tuple),
+    adapter.turnResult(tuple),
+    adapter.turnResult(tuple),
+  ]);
+  assert.equal(a.state, "pending");
+  assert.equal(b.state, "pending");
+  assert.equal(c.state, "pending");
+  assert.equal(shellCalls, 1, "concurrent polls must share a single shell read");
+  assert.equal(threadDetailCalls, 1, "concurrent identical turn-result polls must coalesce into one V2 thread detail read");
+  assert.equal(threadCalls, 0, "native-V2 fast path must not invoke client.thread separately");
+
+  // 2. Subsequent sequential turn-result poll reuses cached project root (0 extra shell calls) and 1 thread read.
+  const second = await adapter.turnResult(tuple);
+  assert.equal(second.state, "pending");
+  assert.equal(shellCalls, 1, "project root cache must avoid repeat shell reads");
+  assert.equal(threadDetailCalls, 2, "sequential poll does one single thread detail read, never two");
+
+  // 3. threadEvents reuses cached project root (0 extra shell calls) and prefetched thread response (1 client.thread read, not 2).
+  const page = await adapter.threadEvents({ threadId });
+  assert.equal(page.threadId, threadId);
+  assert.equal(shellCalls, 1, "threadEvents must reuse cached project root");
+  assert.equal(threadCalls, 1, "threadEvents must not re-fetch client.thread after scope check");
+
+  // 4. Disallowed workspace still fails closed even after project root cache is warm.
+  const restricted = new LoopbackRuntimeAdapter({
+    client,
+    allowedWorkspaces: ["/synthetic/other-workspace"],
+    threadEventsDirectory: directory,
+  });
+  await assert.rejects(restricted.turnResult(tuple), /not allowed|scope|workspace|outside|refused/i);
+});
