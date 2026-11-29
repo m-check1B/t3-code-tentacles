@@ -4,46 +4,9 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
-## [0.5.0-jack.29] - 2026-11-29
-
-### Fixed
-- Raise Antigravity cold session warm-up timeout from 15s to 24s (below Sphere 30s relay timeout with 3s interrupt budget) and recover warm-ups that complete naturally right at the deadline (`already_terminal` / `succeeded`) instead of dropping the user turn.
-
-## [0.5.0-jack.28] - 2026-11-29
-
-### Added
-- Antigravity capability discovery (`readAntigravity`): scans `~/.gemini/config/plugins/*/plugin.json`, plugin-local MCP configs, `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, plugin enabled state, and Antigravity skills.
-- Expanded host CLI registry (`gog`, `lin`, `wrangler`, `cf`, `vercel`, `stripe`, `flyctl`, `hcloud`, `agy`, `pi`, `hermes`, `kimi`), service keywords (`cloudflare`, `vercel`, `stripe`, `hetzner`, `fly`, `gbrain`, `memory`, `mail`), and normalized `instanceId` on MCP/plugin rows.
-
-## [0.5.0-jack.27] - 2026-11-28
-
 ### Fixed
 
-- KRA-10869: Verify T3's `freshProviderContext` receipt on cold Antigravity warm-up turns (`waitForAntigravityWarmup`, fail-closed) and propagate the verified fresh-context receipt (`freshProviderContext: true`, `nativeContextGeneration: input.turnCommandId`) in `turnResult()` for the paired real user turn on both `originate()` and `continue()` (fixing `"Paired Talk has no matching fresh native context receipt"` on real production Local · Antigravity turns with Jack MCP tools).
-
-## [0.5.0-jack.26] - 2026-11-27
-
-### Changed
-
-- KRA-10869: Replaced the Antigravity stdio MCP bridge (`src/antigravity-mcp-bridge.mjs` + `.jack-antigravity-servers.json`) with a hardened in-process loopback Streamable-HTTP proxy (`src/antigravity-mcp-proxy.mjs`, bound strictly to `127.0.0.1:0` with `Host` DNS-rebinding defense, `Origin` CSRF rejection, constant-time per-route Bearer auth, bounded timeouts/sizes/concurrency, single-flight upstream session rotation, and immediate in-flight revocation on `clearWorkspace`/`close`). Works inside packaged macOS Electron Desktop (`runAsNode: false`, `onlyLoadAppFromAsar: true`) with zero external Node dependency and zero Jack per-turn tokens written to disk.
-
-## [0.5.0-jack.25] - 2026-11-27
-
-### Added
-
-- KRA-10869: Local · Antigravity Jack MCP tools promoted to default (`BOT_CONNECTOR_PROVIDERS` now includes `antigravity`), with 1-time cold-session warm-up, `thread-events` filtering, and T3 V2 live provider-thread detection.
-
-## [0.5.0-jack.24] - 2026-11-27
-
-### Fixed
-
-- T3 Code project observability (`bridge.mjs`): prefer the human-readable Bot thread title (e.g. `Jack · Code Builder`) over opaque UUID / 32-hex scratch-folder basenames when originating or continuing Agent Jack Local Bot sessions in T3 Code, and best-effort upgrade legacy opaque-titled Bot projects via `project.meta.update` without ever overwriting user-chosen custom titles or normal repository folder names (PR #44).
-
-## [0.5.0-jack.23] - 2026-11-26
-
-### Fixed
-
-- Local · Codex (`codexHomeAllowed`): stock T3 Code `0.1.11` omits `providerInstances.codex` from `getSettings()` when the built-in Codex provider uses unmodified defaults. Tentacles now treats an omitted `providerInstances.codex` under a valid `providerInstances` object as default `{}` and runs all Codex home, legacy `providers.codex`, `service.env`, and launch-argument checks identically before resolving `~/.codex`, while keeping Row 17 fail-closed for unreadable or malformed settings.
+- `LoopbackRuntimeAdapter` now caches `projectId -> workspaceRoot` lookups with a 5-minute TTL and single-flight `/shell` coalescing (while still enforcing the workspace allowlist fresh on every RPC), shares a single native-V2 `/threads/<id>` read between scope checks and `turn-result`/`thread-events`, and coalesces concurrent identical `turn-result` polls so large T3 instances no longer exceed relay read timeouts during long turns.
 - `thread-events` journals an unsafe upstream message id (longer than 128 characters or outside `[A-Za-z0-9._:-]`, seen on Antigravity) under the same `t3v2-sha256:` digest that `turn-result` reports as `assistantMessageId`, so Jack links the reply it already filed instead of importing it twice. A message already journaled under its raw id keeps it (PR #86).
 - An idempotent `originate` that finds the bridge ledger lock held now waits up to 20 s (below Sphere's 30 s relay wait) instead of failing at once with `Bridge state is busy`, so two Bots starting a Local Talk at the same moment both start (PR #85).
 

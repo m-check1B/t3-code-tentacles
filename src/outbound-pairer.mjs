@@ -18,7 +18,8 @@ import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus } 
 import { classifyFailure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
-import { readBoundedWebSocketData, readOrchestrationSnapshot } from "./t3-client.mjs";
+import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId } from "./t3-client.mjs";
+import { nativeTurnResult, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -332,6 +333,8 @@ export class LoopbackRuntimeAdapter {
     antigravityProxy = createAntigravityMcpProxy(),
     antigravityWarmupTimeoutMs = 24_000,
     antigravityWarmupPollMs = 150,
+    projectRootsTtlMs = 300_000,
+    now = Date.now,
   }) {
     if (!client) throw new Error("Loopback runtime requires a T3 client");
     this.client = client;
@@ -356,6 +359,14 @@ export class LoopbackRuntimeAdapter {
     this.antigravityProxy = antigravityProxy;
     this.antigravityWarmupTimeoutMs = antigravityWarmupTimeoutMs;
     this.antigravityWarmupPollMs = antigravityWarmupPollMs;
+    this.projectRootsTtlMs = projectRootsTtlMs;
+    this.now = now;
+    // Short-TTL projectId -> workspaceRoot cache + single-flight shell refresh so
+    // turn-result / thread-events polling never repeats multi-second /shell reads.
+    // Workspace allowlist policy is still checked fresh on every RPC.
+    this.projectRootsCache = new Map();
+    this.projectRootsRefresh = null;
+    this.inFlightTurnResults = new Map();
     // Tracks threadIds whose live antigravity acp session has already completed Turn 1
     // with `.agents/plugins/jack-tools` configured, so warm-up runs once per cold session.
     this.warmAntigravityThreads = new Set();
@@ -387,22 +398,78 @@ export class LoopbackRuntimeAdapter {
     });
   }
 
-  async requireThreadInScope(threadId) {
+  rememberProjectRoots(projects) {
+    if (!Array.isArray(projects) || this.projectRootsTtlMs <= 0) return;
+    const expiresAt = this.now() + this.projectRootsTtlMs;
+    for (const project of projects) {
+      if (isRecord(project) && typeof project.id === "string" && typeof project.workspaceRoot === "string" && project.workspaceRoot !== "") {
+        this.projectRootsCache.set(project.id, { root: project.workspaceRoot, expiresAt });
+      }
+    }
+  }
+
+  async resolveProjectRoot(projectId) {
+    if (typeof projectId !== "string" || projectId === "") return null;
+    const cached = this.projectRootsCache.get(projectId);
+    if (cached && cached.expiresAt > this.now()) return cached.root;
+    if (!this.client || (typeof this.client.snapshot !== "function" && typeof this.client.shell !== "function")) return null;
+    if (!this.projectRootsRefresh) {
+      this.projectRootsRefresh = Promise.resolve()
+        .then(() => readOrchestrationSnapshot(this.client))
+        .then((snapshot) => {
+          this.rememberProjectRoots(snapshot?.projects);
+          return snapshot;
+        })
+        .finally(() => { this.projectRootsRefresh = null; });
+    }
+    const snapshot = await this.projectRootsRefresh;
+    const refreshed = this.projectRootsCache.get(projectId);
+    if (refreshed) return refreshed.root;
+    const project = (Array.isArray(snapshot?.projects) ? snapshot.projects : [])
+      .find((entry) => isRecord(entry) && entry.id === projectId);
+    return typeof project?.workspaceRoot === "string" && project.workspaceRoot !== "" ? project.workspaceRoot : null;
+  }
+
+  async readScopedThread(threadId, { wantNativeV2Detail = false } = {}) {
     if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
-    if (typeof this.client.thread !== "function") {
-      throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    let rawDetail = null;
+    let response = null;
+    if (wantNativeV2Detail
+      && typeof this.client.request === "function"
+      && typeof this.client.protocol === "function"
+      && typeof this.client.talkCapabilities === "function") {
+      if (this.client.turnResultSource === undefined) {
+        try { await this.client.talkCapabilities(); } catch { /* fall back to standard path */ }
+      }
+      if (this.client.turnResultSource === "native-v2" && await this.client.protocol() === V2_PROTOCOL) {
+        requireFullThreadId(threadId);
+        rawDetail = await this.client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`);
+        response = threadDetailToV1(rawDetail, threadId);
+      }
     }
-    const response = await this.client.thread(threadId);
+    if (response === null) {
+      if (typeof this.client.thread !== "function") {
+        throw new Error(REMOTE_WORKSPACE_REFUSAL);
+      }
+      response = await this.client.thread(threadId);
+    }
     const thread = response?.thread ?? response;
     if (!isRecord(thread) || thread.id !== threadId) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
-    const workspace = await resolveThreadWorkspace(this.client, thread);
+    const workspace = (typeof thread.worktreePath === "string" && thread.worktreePath !== "")
+      ? thread.worktreePath
+      : await this.resolveProjectRoot(thread.projectId);
     if (!this.isWorkspaceAllowed(workspace)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
+    return { workspace, thread, rawDetail, threadResponse: response };
+  }
+
+  async requireThreadInScope(threadId) {
+    const { workspace, thread } = await this.readScopedThread(threadId);
     return { workspace, thread };
   }
 
@@ -410,10 +477,12 @@ export class LoopbackRuntimeAdapter {
     const observed = await this.observeImpl(this.client);
     requireRecord(observed, "Observed Tentacles state");
     const rawThreads = Array.isArray(observed.threads) ? observed.threads.filter(isRecord) : [];
+    if (Array.isArray(observed.projects)) this.rememberProjectRoots(observed.projects);
     const needsProjects = rawThreads.some((thread) => !(typeof thread.worktreePath === "string" && thread.worktreePath !== ""));
     let projectsById = Array.isArray(observed.projects) ? projectRootsMap(observed.projects) : null;
     if (needsProjects && projectsById === null && (typeof this.client.snapshot === "function" || typeof this.client.shell === "function")) {
       const snapshot = await readOrchestrationSnapshot(this.client);
+      this.rememberProjectRoots(snapshot?.projects);
       projectsById = projectRootsMap(snapshot?.projects);
     }
     const allowedThreads = [];
@@ -892,8 +961,11 @@ export class LoopbackRuntimeAdapter {
 
   async threadEvents(params) {
     const input = requireRecord(params, "thread-events params");
-    await this.requireThreadInScope(input.threadId);
-    return this.threadEventsImpl(this.client, input, { directory: this.threadEventsDirectory });
+    const scoped = await this.readScopedThread(input.threadId);
+    const options = this.threadEventsImpl === threadEvents && isRecord(scoped.threadResponse?.thread)
+      ? { directory: this.threadEventsDirectory, prefetchedResponse: scoped.threadResponse }
+      : { directory: this.threadEventsDirectory };
+    return this.threadEventsImpl(this.client, input, options);
   }
 
   refreshModels() {
@@ -960,10 +1032,25 @@ export class LoopbackRuntimeAdapter {
       throw new Error("turn-result requires exactly threadId, messageId and turnCommandId");
     }
     for (const key of keys) requireSafeId(input[key], key);
-    const { thread: scopedThread } = await this.requireThreadInScope(input.threadId);
-    const result = typeof this.client.turnResult === "function"
-      ? await this.client.turnResult(input)
-      : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: input });
+    const inflightKey = `${input.threadId}\0${input.messageId}\0${input.turnCommandId}`;
+    const existing = this.inFlightTurnResults.get(inflightKey);
+    if (existing) return existing;
+    const pending = this._readTurnResult(input, keys).finally(() => {
+      if (this.inFlightTurnResults.get(inflightKey) === pending) {
+        this.inFlightTurnResults.delete(inflightKey);
+      }
+    });
+    this.inFlightTurnResults.set(inflightKey, pending);
+    return pending;
+  }
+
+  async _readTurnResult(input, keys) {
+    const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
+    const result = rawDetail !== null
+      ? nativeTurnResult(rawDetail, input)
+      : (typeof this.client.turnResult === "function"
+        ? await this.client.turnResult(input)
+        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: input }));
     requireRecord(result, "turn-result response");
     if (keys.some((key) => result[key] !== input[key])
       || !["pending", "succeeded", "failed", "cancelled"].includes(result.state)

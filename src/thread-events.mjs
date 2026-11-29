@@ -474,7 +474,7 @@ export function recordThreadEvents(threadId, candidates, { directory = DEFAULT_T
   }
 }
 
-export async function threadEvents(client, params, { directory = DEFAULT_THREAD_EVENTS_DIRECTORY, maxJournalBytes = MAX_JOURNAL_BYTES } = {}) {
+export async function threadEvents(client, params, { directory = DEFAULT_THREAD_EVENTS_DIRECTORY, maxJournalBytes = MAX_JOURNAL_BYTES, prefetchedResponse = null } = {}) {
   if (!record(params) || Object.keys(params).some((key) => !["threadId", "afterSequence", "limit", "includeTurnEnd"].includes(key))) {
     throw new Error("Invalid thread-events params");
   }
@@ -482,7 +482,7 @@ export async function threadEvents(client, params, { directory = DEFAULT_THREAD_
   if (typeof includeTurnEnd !== "boolean") throw new Error("Invalid thread-events params");
   if (!UUID.test(threadId) || !Number.isSafeInteger(afterSequence) || afterSequence < 0
     || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("Invalid thread-events cursor");
-  const response = await client.thread(threadId);
+  const response = prefetchedResponse ?? await client.thread(threadId);
   if (!record(response?.thread) || response.thread.id !== threadId) throw new Error("Thread identity mismatch");
   // If upstream announces windowed history, refuse silent loss. A future T3
   // full-history/event API adapter must explicitly page it before projecting.
