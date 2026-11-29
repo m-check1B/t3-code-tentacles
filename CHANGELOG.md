@@ -4,6 +4,11 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.0-jack.29] - 2026-11-29
+
+### Fixed
+- Raise Antigravity cold session warm-up timeout from 15s to 24s (below Sphere 30s relay timeout with 3s interrupt budget) and recover warm-ups that complete naturally right at the deadline (`already_terminal` / `succeeded`) instead of dropping the user turn.
+
 ## [0.5.0-jack.28] - 2026-11-29
 
 ### Added
