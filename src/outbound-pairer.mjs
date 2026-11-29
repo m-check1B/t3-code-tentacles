@@ -330,7 +330,7 @@ export class LoopbackRuntimeAdapter {
     frameBytes = DEFAULT_MAX_FRAME_BYTES,
     codexFiles = codexOuterFiles(),
     antigravityProxy = createAntigravityMcpProxy(),
-    antigravityWarmupTimeoutMs = 15_000,
+    antigravityWarmupTimeoutMs = 24_000,
     antigravityWarmupPollMs = 150,
   }) {
     if (!client) throw new Error("Loopback runtime requires a T3 client");
@@ -513,21 +513,23 @@ export class LoopbackRuntimeAdapter {
       return session.activeTurnId == null && !["running", "starting"].includes(session.status);
     };
     const interruptWarmup = async () => {
-      if (!hasTuple || typeof this.client.dispatch !== "function") return;
+      if (!hasTuple || typeof this.client.dispatch !== "function") return null;
       try {
         // Lock-free interrupt: callers inside `continue()` already hold `withThreadLock`.
-        await this.interrupter.interruptLockFree({
+        return await this.interrupter.interruptLockFree({
           requestId: `antigravity-warmup:${randomUUID()}`,
           threadId: turn.threadId,
           messageId: turn.messageId,
           turnCommandId: turn.turnCommandId,
           reason: "user_stop",
         }, { totalBudgetMs: 3_000 });
-      } catch { /* best effort, never leak secrets */ }
+      } catch {
+        return null; /* best effort, never leak secrets */
+      }
     };
-    const waitUntilIdle = async () => {
+    const waitUntilIdle = async (idleDeadline = deadline) => {
       if (!canReadThread) return true;
-      while (!signal?.aborted && Date.now() < deadline) {
+      while (!signal?.aborted && Date.now() < idleDeadline) {
         try {
           const response = await this.client.thread(turn.threadId);
           const thread = response?.thread ?? response;
@@ -535,9 +537,36 @@ export class LoopbackRuntimeAdapter {
         } catch {
           // Transient read error: retry until deadline.
         }
-        await sleep(Math.min(this.antigravityWarmupPollMs, Math.max(0, deadline - Date.now())));
+        await sleep(Math.min(this.antigravityWarmupPollMs, Math.max(0, idleDeadline - Date.now())));
       }
       return false;
+    };
+    const evaluateResult = async (result, idleDeadline = deadline) => {
+      const idle = await waitUntilIdle(idleDeadline);
+      if (signal?.aborted) return null;
+      if (!idle) return null; // Still busy at deadline: interrupt & fail rather than dispatching onto busy session.
+      if (requireFreshReceipt) {
+        const verifiedFresh = result.state === "succeeded"
+          && result.threadId === turn.threadId
+          && result.messageId === turn.messageId
+          && result.turnCommandId === turn.turnCommandId
+          && typeof result.turnId === "string" && result.turnId.length > 0 && SAFE_ID.test(result.turnId)
+          && result.freshProviderContext === true
+          && result.nativeContextGeneration === turn.turnCommandId
+          && result.instanceId === "antigravity";
+        if (!verifiedFresh) {
+          throw new Error("Antigravity warm-up did not establish fresh provider context");
+        }
+        return {
+          warmed: true,
+          freshProof: Object.freeze({
+            warmupTurnCommandId: turn.turnCommandId,
+            warmupTurnId: result.turnId,
+            instanceId: "antigravity",
+          }),
+        };
+      }
+      return { warmed: result.state === "succeeded", freshProof: null };
     };
 
     while (!signal?.aborted && Date.now() < deadline) {
@@ -545,31 +574,9 @@ export class LoopbackRuntimeAdapter {
         let result = null;
         try { result = await readResult(); } catch { result = null; }
         if (isRecord(result) && typeof result.state === "string" && result.state !== "pending") {
-          const idle = await waitUntilIdle();
-          if (signal?.aborted) break;
-          if (!idle) break; // Still busy at deadline: interrupt & fail rather than dispatching onto busy session.
-          if (requireFreshReceipt) {
-            const verifiedFresh = result.state === "succeeded"
-              && result.threadId === turn.threadId
-              && result.messageId === turn.messageId
-              && result.turnCommandId === turn.turnCommandId
-              && typeof result.turnId === "string" && result.turnId.length > 0 && SAFE_ID.test(result.turnId)
-              && result.freshProviderContext === true
-              && result.nativeContextGeneration === turn.turnCommandId
-              && result.instanceId === "antigravity";
-            if (!verifiedFresh) {
-              throw new Error("Antigravity warm-up did not establish fresh provider context");
-            }
-            return {
-              warmed: true,
-              freshProof: Object.freeze({
-                warmupTurnCommandId: turn.turnCommandId,
-                warmupTurnId: result.turnId,
-                instanceId: "antigravity",
-              }),
-            };
-          }
-          return { warmed: result.state === "succeeded", freshProof: null };
+          const settled = await evaluateResult(result);
+          if (settled === null) break;
+          return settled;
         }
       } else if (canReadThread) {
         let response = null;
@@ -589,8 +596,19 @@ export class LoopbackRuntimeAdapter {
       await sleep(Math.min(this.antigravityWarmupPollMs, Math.max(0, deadline - Date.now())));
     }
 
-    await interruptWarmup();
+    const interruptRes = await interruptWarmup();
     if (signal?.aborted) throw new Error("Antigravity session warm-up cancelled");
+    // If a cold antigravity acp warm-up completed right at the deadline so interrupt
+    // observed already_terminal/succeeded, verify and reuse it instead of dropping the
+    // real user turn and leaving an orphaned session reset.
+    if (canTurnResult && interruptRes?.status === "already_terminal" && interruptRes?.outcome === "succeeded") {
+      let lateResult = null;
+      try { lateResult = await readResult(); } catch { lateResult = null; }
+      if (isRecord(lateResult) && lateResult.state === "succeeded") {
+        const settled = await evaluateResult(lateResult, Date.now() + 1_500);
+        if (settled) return settled;
+      }
+    }
     throw new Error("Antigravity session warm-up timed out");
   }
 
@@ -726,7 +744,7 @@ export class LoopbackRuntimeAdapter {
         const serviceEnv = readT3ServiceEnv(this.codexFiles.serviceEnv);
         checkCodexLaunchArgs(settings, serviceEnv.T3CODE_CODEX_LAUNCH_ARGS);
         // KRA-10891: the name check and the trust table use exactly the one allowed home.
-        const codexHome = codexHomeAllowed(settings, serviceEnv, this.workspaceHome !== undefined ? { home: this.workspaceHome } : undefined);
+        const codexHome = codexHomeAllowed(settings, serviceEnv);
         checkCodexServerNames(codexHome, servers.map(server => server.name), this.codexFiles.system);
         checkCodexAncestorLayers(workspace, servers.map(server => server.name));
         return planCodexTrust(codexHome, workspace);
