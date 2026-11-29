@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ANTIGRAVITY_SETUP_URL } from "./antigravity.mjs";
 import { defaultStateDir, executableCandidates, pathFor, readEnvPath, redactHomePaths, signalProcessTree } from "./platform.mjs";
 
 // KRA-7369: capability awareness. Tentacles does not build connectors; it tells
@@ -10,7 +11,7 @@ import { defaultStateDir, executableCandidates, pathFor, readEnvPath, redactHome
 // Design and redaction rules: docs/capability-awareness.md.
 
 export const CAPABILITIES_SCHEMA = "tentacles.capabilities.v1";
-export const CAPABILITY_REGISTRY_VERSION = "2026-10-14.1";
+export const CAPABILITY_REGISTRY_VERSION = "2026-11-29.1";
 export const DEFAULT_CAPABILITIES_FILE = path.join(defaultStateDir(), "capabilities.v1.json");
 export const PROBE_TIMEOUT_MS = 5_000;
 export const SCAN_DEADLINE_MS = 30_000;
@@ -52,18 +53,58 @@ export const CAPABILITY_REGISTRY = Object.freeze([
     install: { default: "npm install -g @schpet/linear-cli" },
     signIn: "linear auth login",
   }),
+  cli("lin", "Linear CLI (lin)", ["linear"], "work", {
+    install: { default: "Install lin CLI" },
+    signIn: "lin auth",
+  }),
   cli("gcloud", "Google Cloud CLI", ["google-cloud", "gcp"], "cloud", {
     auth: { args: ["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"], mode: "stdout-nonempty", verified: true },
     install: { darwin: "brew install --cask google-cloud-sdk", linux: "Install from https://cloud.google.com/sdk/docs/install", win32: "Install from https://cloud.google.com/sdk/docs/install" },
     signIn: "gcloud auth login",
   }),
+  cli("gog", "Google Workspace CLI (gog)", ["gmail", "google-calendar", "google-drive", "google-workspace"], "work", {
+    auth: { args: ["auth", "list", "-j"], mode: "exit", verified: false },
+    install: { darwin: "brew install steipete/tap/gogcli", default: "Install gogcli from https://github.com/steipete/gogcli" },
+    signIn: "gog auth login",
+  }),
   cli("gws", "Google Workspace CLI", ["gmail", "google-drive", "google-calendar", "google-workspace"], "work", {
     install: { default: "npm install -g @googleworkspace/cli" },
     signIn: "gws auth login",
   }),
+  cli("wrangler", "Cloudflare Wrangler", ["cloudflare"], "cloud", {
+    auth: { args: ["whoami"], mode: "exit", verified: false },
+    install: { default: "npm install -g wrangler" },
+    signIn: "wrangler login",
+  }),
+  cli("cf", "Cloudflare CLI", ["cloudflare"], "cloud", {
+    install: { default: "Install cf CLI from https://developers.cloudflare.com" },
+    signIn: "cf auth login",
+  }),
+  cli("vercel", "Vercel CLI", ["vercel"], "cloud", {
+    auth: { args: ["whoami"], mode: "exit", verified: false },
+    install: { default: "npm install -g vercel" },
+    signIn: "vercel login",
+  }),
+  cli("stripe", "Stripe CLI", ["stripe"], "work", {
+    install: { darwin: "brew install stripe/stripe-cli/stripe", default: "Install from https://docs.stripe.com/stripe-cli" },
+    signIn: "stripe login",
+  }),
+  cli("flyctl", "Fly.io CLI", ["fly"], "cloud", {
+    auth: { args: ["auth", "whoami"], mode: "exit", verified: false },
+    install: { darwin: "brew install flyctl", default: "curl -L https://fly.io/install.sh | sh" },
+    signIn: "flyctl auth login",
+  }),
+  cli("hcloud", "Hetzner Cloud CLI", ["hetzner"], "cloud", {
+    install: { darwin: "brew install hcloud", default: "Install from https://github.com/hetznercloud/cli" },
+    signIn: "hcloud context create",
+  }),
   cli("slack", "Slack CLI", ["slack"], "chat", {
     install: { default: "Install from https://tools.slack.dev/slack-cli" },
     signIn: "slack login",
+  }),
+  cli("agy", "Antigravity CLI", ["antigravity"], "lab", {
+    install: { default: "Install Antigravity in T3 Code Settings → Providers" },
+    signIn: ANTIGRAVITY_SETUP_URL,
   }),
   cli("claude", "Claude Code", ["claude-code"], "lab", {
     auth: { args: ["auth", "status"], mode: "exit", verified: false },
@@ -91,6 +132,15 @@ export const CAPABILITY_REGISTRY = Object.freeze([
     install: { default: "npm install -g @google/gemini-cli" },
     signIn: "gemini (choose Login with Google)",
   }),
+  cli("pi", "Pi CLI", ["pi"], "lab", {
+    install: { default: "Install Pi CLI" },
+  }),
+  cli("hermes", "Hermes CLI", ["hermes"], "lab", {
+    install: { default: "Install Hermes CLI" },
+  }),
+  cli("kimi", "Kimi CLI", ["kimi"], "lab", {
+    install: { default: "Install Kimi CLI" },
+  }),
   cli("uv", "uv", ["python-tools"], "toolchain", { install: { default: "curl -LsSf https://astral.sh/uv/install.sh | sh" } }),
   cli("npm", "npm", ["node-tools"], "toolchain", { install: { default: "Install Node.js 22+ from https://nodejs.org" } }),
   cli("docker", "Docker", ["containers"], "toolchain", { install: { default: "Install Docker from https://docs.docker.com/get-docker" } }),
@@ -110,10 +160,17 @@ export const SERVICE_KEYWORDS = Object.freeze({
   forgejo: ["forgejo", "gitea"],
   slack: ["slack"],
   notion: ["notion"],
-  gmail: ["gmail"],
+  gmail: ["gmail", "mail"],
   "google-drive": ["gdrive", "google-drive", "googledrive"],
   "google-calendar": ["gcal", "google-calendar", "calendar"],
   "google-workspace": ["google-workspace", "gworkspace"],
+  cloudflare: ["cloudflare", "wrangler"],
+  vercel: ["vercel"],
+  stripe: ["stripe"],
+  hetzner: ["hetzner", "hcloud"],
+  fly: ["fly", "flyctl"],
+  gbrain: ["gbrain"],
+  memory: ["jack-memory", "memory"],
   telegram: ["telegram"],
   whatsapp: ["whatsapp"],
   sentry: ["sentry"],
@@ -486,7 +543,71 @@ function readGemini({ home }) {
   };
 }
 
+function readAntigravity({ home }) {
+  const config = readJson(path.join(home, ".gemini", "config", "config.json"));
+  const pluginConfig = isRecord(config?.plugins) ? config.plugins : {};
+  const pluginsDir = path.join(home, ".gemini", "config", "plugins");
+  const installedPlugins = directoryNames(pluginsDir, { requireFile: "plugin.json" });
+
+  const plugins = [];
+  const mcpByName = new Map();
+  const addMcp = (row) => {
+    if (!mcpByName.has(row.name)) mcpByName.set(row.name, row);
+  };
+
+  // User-level Antigravity MCP servers (~/.gemini/antigravity/mcp_config.json and ~/.gemini/config/mcp_config.json)
+  for (const file of [
+    path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+  ]) {
+    const doc = readJson(file);
+    for (const row of mcpEntries("antigravity", doc?.mcpServers, "user")) addMcp(row);
+  }
+
+  // Installed Antigravity plugins (~/.gemini/config/plugins/<name>/)
+  const skillNames = new Set([
+    ...directoryNames(path.join(home, ".gemini", "config", "skills"), { requireFile: "SKILL.md" }),
+    ...directoryNames(path.join(home, ".gemini", "skills"), { requireFile: "SKILL.md" }),
+  ]);
+
+  for (const name of installedPlugins) {
+    const entry = pluginConfig[name];
+    const enabled = isRecord(entry) ? enabledOf(entry) : entry !== false;
+    plugins.push({ lab: "antigravity", name, enabled });
+    const dir = path.join(pluginsDir, name);
+    for (const skill of directoryNames(path.join(dir, "skills"), { requireFile: "SKILL.md" })) skillNames.add(skill);
+    // Plugin-local MCP configs (mcp_config.json, mcp.json, or object mcpServers inside plugin.json)
+    const pluginMcpSources = [
+      readJson(path.join(dir, "mcp_config.json"))?.mcpServers,
+      readJson(path.join(dir, "mcp.json"))?.mcpServers,
+      readJson(path.join(dir, "plugin.json"))?.mcpServers,
+    ];
+    for (const servers of pluginMcpSources) {
+      if (!isRecord(servers)) continue;
+      for (const row of mcpEntries("antigravity", servers, "plugin")) {
+        addMcp(enabled ? row : { ...row, state: "disabled" });
+      }
+    }
+  }
+
+  return {
+    mcp: [...mcpByName.values()],
+    plugins,
+    skills: [...skillNames].sort().map((name) => ({ lab: "antigravity", name })),
+  };
+}
+
+export const LAB_INSTANCE_IDS = Object.freeze({
+  antigravity: "antigravity",
+  claude: "claudeAgent",
+  codex: "codex",
+  cursor: "cursor",
+  opencode: "opencode",
+  gemini: "gemini",
+});
+
 export const LAB_CONFIG_READERS = Object.freeze({
+  antigravity: readAntigravity,
   claude: readClaude,
   codex: readCodex,
   cursor: readCursor,
@@ -574,6 +695,7 @@ function safeNames(rows, limit) {
 
 // One sign-in fix per lab for a signed-out MCP server; the name is a safe name.
 const MCP_SIGN_IN = Object.freeze({
+  antigravity: () => ANTIGRAVITY_SETUP_URL,
   codex: (name) => `codex mcp login ${name}`,
   claude: (name) => `In Claude Code run /mcp and authenticate ${name}`,
   cursor: (name) => `In Cursor open Settings > MCP and sign in to ${name}`,
@@ -635,8 +757,22 @@ export async function scanCapabilities({
       registry.map((entry) => ({ ...missingRow(entry), state: "probe_timeout", installed: null })),
       [],
     ];
-    const mcp = safeNames(labConfigs.flatMap((config) => config.mcp ?? []).map((row) => ({ ...row, services: servicesForName(row.name) })), LIMITS.mcp);
-    const plugins = safeNames(labConfigs.flatMap((config) => config.plugins ?? []).map((row) => ({ ...row, services: servicesForName(row.name) })), LIMITS.plugins);
+    const mcp = safeNames(
+      labConfigs.flatMap((config) => config.mcp ?? []).map((row) => ({
+        ...row,
+        instanceId: row.instanceId ?? LAB_INSTANCE_IDS[row.lab] ?? row.lab,
+        services: servicesForName(row.name),
+      })),
+      LIMITS.mcp,
+    );
+    const plugins = safeNames(
+      labConfigs.flatMap((config) => config.plugins ?? []).map((row) => ({
+        ...row,
+        instanceId: row.instanceId ?? LAB_INSTANCE_IDS[row.lab] ?? row.lab,
+        services: servicesForName(row.name),
+      })),
+      LIMITS.plugins,
+    );
     const skills = safeNames(labConfigs.flatMap((config) => config.skills ?? []), LIMITS.skills);
     const document = {
       schema: CAPABILITIES_SCHEMA,

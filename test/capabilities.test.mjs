@@ -655,3 +655,63 @@ test("labsFromDoctor stays readiness-only: a ready lab's advisory action is no f
   ]);
   assert.doesNotMatch(JSON.stringify(labs), /synthetic-t3|synthetic-pick/);
 });
+
+test("readAntigravity discovers user MCPs, installed plugins, plugin MCPs, disabled state, skills and strips secrets", async (t) => {
+  const box = sandbox(t);
+  const agDir = path.join(box.home, ".gemini", "antigravity");
+  const cfgDir = path.join(box.home, ".gemini", "config");
+  const pluginsDir = path.join(cfgDir, "plugins");
+  fs.mkdirSync(agDir, { recursive: true });
+  fs.mkdirSync(path.join(pluginsDir, "linear"), { recursive: true });
+  fs.mkdirSync(path.join(pluginsDir, "cloudflare", "skills", "workers"), { recursive: true });
+  fs.mkdirSync(path.join(pluginsDir, "gmail"), { recursive: true });
+  fs.mkdirSync(path.join(pluginsDir, "disabled-notion"), { recursive: true });
+
+  fs.writeFileSync(path.join(agDir, "mcp_config.json"), JSON.stringify({
+    mcpServers: {
+      stripe: { command: "npx", args: ["-y", "@stripe/mcp"], env: { STRIPE_KEY: SECRETS[2] } },
+      "linear-mcp-server": { command: "node", args: ["srv.js"], env: { LINEAR_API_KEY: SECRETS[1] } },
+    },
+  }));
+  fs.writeFileSync(path.join(cfgDir, "config.json"), JSON.stringify({
+    plugins: {
+      linear: { installedFrom: "marketplace" },
+      cloudflare: { installedFrom: "marketplace" },
+      gmail: { installedFrom: "marketplace" },
+      "disabled-notion": { enabled: false },
+    },
+  }));
+  for (const name of ["linear", "cloudflare", "gmail", "disabled-notion"]) {
+    fs.writeFileSync(path.join(pluginsDir, name, "plugin.json"), JSON.stringify({ name }));
+  }
+  fs.writeFileSync(path.join(pluginsDir, "linear", "mcp_config.json"), JSON.stringify({
+    mcpServers: { linear: { serverUrl: "https://mcp.linear.app/mcp" } },
+  }));
+  fs.writeFileSync(path.join(pluginsDir, "cloudflare", "mcp_config.json"), JSON.stringify({
+    mcpServers: { cloudflare: { serverUrl: "https://mcp.cloudflare.com/mcp" } },
+  }));
+  fs.writeFileSync(path.join(pluginsDir, "cloudflare", "skills", "workers", "SKILL.md"), "# Workers\n");
+  fs.writeFileSync(path.join(pluginsDir, "disabled-notion", "mcp_config.json"), JSON.stringify({
+    mcpServers: { notion: { serverUrl: "https://mcp.notion.com/mcp" } },
+  }));
+
+  const document = await scan(t, box, [], { readers: { antigravity: LAB_CONFIG_READERS.antigravity } });
+  const raw = JSON.stringify(document);
+  for (const secret of SECRETS) assert.ok(!raw.includes(secret), `leaked secret ${secret}`);
+
+  const mcpByName = Object.fromEntries(document.mcp.map((row) => [row.name, row]));
+  assert.equal(mcpByName.stripe.lab, "antigravity");
+  assert.equal(mcpByName.stripe.instanceId, "antigravity");
+  assert.equal(mcpByName.stripe.state, "configured");
+  assert.deepEqual(mcpByName.stripe.services, ["stripe"]);
+  assert.equal(mcpByName.linear.transport, "http");
+  assert.equal(mcpByName.linear.scope, "plugin");
+  assert.deepEqual(mcpByName.cloudflare.services, ["cloudflare"]);
+  assert.equal(mcpByName.notion.state, "disabled");
+
+  const pluginsByName = Object.fromEntries(document.plugins.map((row) => [row.name, row]));
+  assert.equal(pluginsByName.gmail.enabled, true);
+  assert.deepEqual(pluginsByName.gmail.services, ["gmail"]);
+  assert.equal(pluginsByName["disabled-notion"].enabled, false);
+  assert.ok(document.skills.some((s) => s.lab === "antigravity" && s.name === "workers"));
+});

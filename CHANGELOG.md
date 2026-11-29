@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.0-jack.28] - 2026-11-29
+
+### Added
+- Antigravity capability discovery (`readAntigravity`): scans `~/.gemini/config/plugins/*/plugin.json`, plugin-local MCP configs, `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, plugin enabled state, and Antigravity skills.
+- Expanded host CLI registry (`gog`, `lin`, `wrangler`, `cf`, `vercel`, `stripe`, `flyctl`, `hcloud`, `agy`, `pi`, `hermes`, `kimi`), service keywords (`cloudflare`, `vercel`, `stripe`, `hetzner`, `fly`, `gbrain`, `memory`, `mail`), and normalized `instanceId` on MCP/plugin rows.
+
 ## [0.5.0-jack.27] - 2026-11-28
 
 ### Fixed
