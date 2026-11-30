@@ -564,3 +564,143 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId })
     ...(state === "pending" ? {} : fresh),
   };
 }
+
+// ── Live turn progress (talkTurnProgress/v1, ephemeral display-only lane) ──
+
+const MAX_PROGRESS_TEXT_BYTES = 16 * 1024;
+const MAX_PROGRESS_RECENT_STEPS = 30;
+const PROGRESS_ACTIVE_STATUSES = new Set(["in_progress", "running", "pending", "starting", "queued", "streaming"]);
+
+function tailUtf8(text, maxBytes) {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  // Skip UTF-8 continuation bytes (10xxxxxx) so slicing never splits a multibyte char.
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return { text: buf.subarray(start).toString("utf8"), truncated: true };
+}
+
+function progressItemDescriptor(item) {
+  const active = PROGRESS_ACTIVE_STATUSES.has(item.status);
+  const failed = item.status === "failed";
+  const status = failed ? "failed" : active ? "running" : "completed";
+  if (item.type === "command_execution") {
+    return { kind: "command", status, label: failed ? "Command failed" : active ? "Running a command" : "Ran a command" };
+  }
+  if (item.type === "file_change") {
+    return { kind: "file", status, label: failed ? "File edit failed" : active ? "Editing files" : "Edited files" };
+  }
+  if (item.type === "file_search") {
+    return { kind: "file", status, label: failed ? "File search failed" : active ? "Searching files" : "Searched files" };
+  }
+  if (item.type === "web_search") {
+    const results = Array.isArray(item.results) ? item.results : [];
+    const pattern = Array.isArray(item.patterns) && typeof item.patterns[0] === "string" ? item.patterns[0].trim() : "";
+    const fetched = (results.length > 0 && results.every((result) => isRecord(result) && result.snippet !== undefined && result.title === undefined))
+      || /^https?:\/\//i.test(pattern);
+    const label = fetched
+      ? (failed ? "Reading a web page failed" : active ? "Reading a web page" : "Read a web page")
+      : (failed ? "Web search failed" : active ? "Searching the web" : "Searched the web");
+    return { kind: "web", status, label };
+  }
+  if (item.type === "dynamic_tool") {
+    const qualified = typeof item.toolName === "string" ? /^mcp__(.+?)__(.+)$/i.exec(item.toolName) : null;
+    const sourceKey = isRecord(item.toolSource) && typeof item.toolSource.key === "string" ? item.toolSource.key : "";
+    if (qualified || sourceKey.startsWith("mcp:")) {
+      const server = toolLabel(isRecord(item.toolSource) ? item.toolSource.name : null) ?? toolLabel(qualified?.[1]) ?? toolLabel(sourceKey.slice(4));
+      let tool = toolLabel(qualified?.[2] ?? item.toolName);
+      const keyServer = sourceKey.startsWith("mcp:") ? sourceKey.slice(4) : "";
+      if (tool && keyServer && tool.toLowerCase().startsWith(`${keyServer.toLowerCase()}.`)) tool = toolLabel(tool.slice(keyServer.length + 1));
+      if (tool) {
+        const suffix = server ? ` (${server})` : "";
+        return { kind: "tool", status, label: `${failed ? "Tool failed" : active ? "Using" : "Used"}: ${tool}${suffix}` };
+      }
+    }
+    // Built-in lab tools: generic verb only; never item.title, input or output.
+    return { kind: "tool", status, label: failed ? "Tool failed" : active ? "Using a tool" : "Used a tool" };
+  }
+  if (item.type === "subagent") {
+    return { kind: "other", status, label: failed ? "Subagent failed" : active ? "Running a subagent" : "Subagent finished" };
+  }
+  if (item.type === "todo_list") {
+    return { kind: "other", status, label: active ? "Updating plan" : "Updated plan" };
+  }
+  return null;
+}
+
+/**
+ * Derive an ephemeral, display-only live progress snapshot (`talkTurnProgress/v1`)
+ * from the already-fetched V2 thread detail. Zero extra T3 reads; never leaks user
+ * policy envelopes or built-in tool inputs/outputs.
+ */
+export function nativeTurnProgress(detail, { threadId, messageId }) {
+  const projection = detail?.projection;
+  if (!isRecord(projection?.thread) || projection.thread.id !== threadId) return null;
+  const runs = validatedRuns(projection);
+  const matches = runs.filter((run) => run.userMessageId === messageId);
+  if (matches.length !== 1) return null;
+  const run = matches[0];
+  const turnId = typeof run.id === "string" && SAFE_RESULT_ID.test(run.id) ? run.id : null;
+  const messages = Array.isArray(projection.messages) ? projection.messages : [];
+  const assistantChunks = messages
+    .filter((message) => message?.role === "assistant" && message.runId === run.id && typeof message.text === "string" && message.text.trim().length > 0)
+    .map((message) => message.text);
+  const joinedText = assistantChunks.join("\n\n");
+  const bounded = tailUtf8(joinedText, MAX_PROGRESS_TEXT_BYTES);
+
+  const byKind = { command: 0, file: 0, web: 0, tool: 0, other: 0 };
+  let total = 0;
+  let failed = 0;
+  const recentSteps = [];
+  let activeCurrent = null;
+  let activeThought = null;
+  let latestStep = null;
+
+  for (const item of Array.isArray(projection.turnItems) ? projection.turnItems : []) {
+    if (!isRecord(item) || item.runId !== run.id) continue;
+    const at = [item.completedAt, item.updatedAt, item.startedAt, item.createdAt].find(
+      (value) => typeof value === "string" && Number.isFinite(Date.parse(value)),
+    ) ?? null;
+    if (item.type === "reasoning" && PROGRESS_ACTIVE_STATUSES.has(item.status)) {
+      activeThought = { label: "Thinking", since: at };
+      continue;
+    }
+    if (item.type === "compaction" && PROGRESS_ACTIVE_STATUSES.has(item.status)) {
+      activeThought = { label: "Compacting context", since: at };
+      continue;
+    }
+    const desc = progressItemDescriptor(item);
+    if (!desc) continue;
+    total += 1;
+    if (desc.status === "failed") failed += 1;
+    byKind[desc.kind] = (byKind[desc.kind] ?? 0) + 1;
+    const step = {
+      id: typeof item.id === "string" ? safeResultId(item.id) ?? `step-${total}` : `step-${total}`,
+      label: desc.label,
+      kind: desc.kind,
+      status: desc.status,
+      ...(at ? { at } : {}),
+    };
+    recentSteps.push(step);
+    latestStep = { label: desc.label, since: at };
+    if (desc.status === "running") {
+      activeCurrent = { label: desc.label, since: item.startedAt ?? at };
+    }
+  }
+
+  const current = activeCurrent ?? activeThought ?? latestStep ?? (bounded.text ? { label: "Writing reply", since: null } : null);
+  const updatedAt = [projection.updatedAt, run.updatedAt, run.startedAt, run.requestedAt].find(
+    (value) => typeof value === "string" && Number.isFinite(Date.parse(value)),
+  ) ?? new Date().toISOString();
+
+  return {
+    v: 1,
+    turnId,
+    text: bounded.text,
+    textTruncated: bounded.truncated,
+    steps: { total, failed, byKind },
+    current,
+    recentSteps: recentSteps.slice(-MAX_PROGRESS_RECENT_STEPS),
+    updatedAt,
+  };
+}

@@ -141,7 +141,8 @@
           "jackMcpHeaders": false,
           "jackMcpPublicUrls": [
             "https://learn.microsoft.com/api/mcp"
-          ]
+          ],
+          "talkTurnProgress": "v1"
         }
       },
       "receipt": {
@@ -324,7 +325,8 @@
           "jackMcpHeaders": false,
           "jackMcpPublicUrls": [
             "https://learn.microsoft.com/api/mcp"
-          ]
+          ],
+          "talkTurnProgress": "v1"
         }
       },
       "receipt": {
