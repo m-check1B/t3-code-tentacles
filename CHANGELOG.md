@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented here.
 
+## 0.5.0-jack.31
+
+- Add negotiated `talkTurnProgress: "v1"` live streaming text tail (16 KiB UTF-8-safe) and safe step summary on pending `turn-result` calls when `includeProgress: true` is requested.
+
 ## [Unreleased]
 
 ### Fixed

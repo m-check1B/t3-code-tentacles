@@ -19,7 +19,7 @@ import { classifyFailure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId } from "./t3-client.mjs";
-import { nativeTurnResult, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { nativeTurnProgress, nativeTurnResult, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -996,7 +996,11 @@ export class LoopbackRuntimeAdapter {
     // pairing without one (an older Agent Jack) does not invite them: that Agent Jack
     // then refuses its own connector turns as it did on jack.19. Learn still rides.
     const { jackMcpProxy, jackMcpSelf, ...unpinned } = BOT_CONNECTOR_CAPABILITIES;
-    const advert = { ...(this.jackOrigin ? BOT_CONNECTOR_CAPABILITIES : unpinned), jackMcpProviders: botConnectorProviders() };
+    const advert = {
+      ...(this.jackOrigin ? BOT_CONNECTOR_CAPABILITIES : unpinned),
+      jackMcpProviders: botConnectorProviders(),
+      talkTurnProgress: "v1",
+    };
     // Only T3's OpenCode 2 road (one shared server, per-request folder) is built;
     // T3 runs OpenCode below 2 through another adapter.
     const opencode = report.labs?.find(lab => lab.instanceId === "opencode");
@@ -1028,14 +1032,21 @@ export class LoopbackRuntimeAdapter {
   async turnResult(params) {
     const input = requireRecord(params, "turn-result params");
     const keys = ["threadId", "messageId", "turnCommandId"];
-    if (Object.keys(input).length !== keys.length || keys.some((key) => !Object.hasOwn(input, key))) {
-      throw new Error("turn-result requires exactly threadId, messageId and turnCommandId");
+    const optionalKeys = new Set(["includeProgress"]);
+    const provided = Object.keys(input);
+    if (keys.some((key) => !Object.hasOwn(input, key))
+      || provided.some((key) => !keys.includes(key) && !optionalKeys.has(key))) {
+      throw new Error("turn-result requires exactly threadId, messageId and turnCommandId (optional includeProgress)");
     }
+    if (Object.hasOwn(input, "includeProgress") && typeof input.includeProgress !== "boolean") {
+      throw new Error("turn-result includeProgress must be a boolean");
+    }
+    const includeProgress = input.includeProgress === true;
     for (const key of keys) requireSafeId(input[key], key);
-    const inflightKey = `${input.threadId}\0${input.messageId}\0${input.turnCommandId}`;
+    const inflightKey = `${input.threadId}\0${input.messageId}\0${input.turnCommandId}\0${includeProgress ? "1" : "0"}`;
     const existing = this.inFlightTurnResults.get(inflightKey);
     if (existing) return existing;
-    const pending = this._readTurnResult(input, keys).finally(() => {
+    const pending = this._readTurnResult(input, keys, { includeProgress }).finally(() => {
       if (this.inFlightTurnResults.get(inflightKey) === pending) {
         this.inFlightTurnResults.delete(inflightKey);
       }
@@ -1044,13 +1055,14 @@ export class LoopbackRuntimeAdapter {
     return pending;
   }
 
-  async _readTurnResult(input, keys) {
+  async _readTurnResult(input, keys, { includeProgress = false } = {}) {
     const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
+    const legacyBody = { threadId: input.threadId, messageId: input.messageId, turnCommandId: input.turnCommandId };
     const result = rawDetail !== null
       ? nativeTurnResult(rawDetail, input)
       : (typeof this.client.turnResult === "function"
-        ? await this.client.turnResult(input)
-        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: input }));
+        ? await this.client.turnResult(legacyBody)
+        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: legacyBody }));
     requireRecord(result, "turn-result response");
     if (keys.some((key) => result[key] !== input[key])
       || !["pending", "succeeded", "failed", "cancelled"].includes(result.state)
@@ -1088,11 +1100,15 @@ export class LoopbackRuntimeAdapter {
     const prefetchedFailed = typeof scopedThread?.session?.lastError === "string" && scopedThread.session.lastError.trim().length > 0
       ? scopedThread : null;
     const failureDetail = result.state === "failed" ? redactFailureLine(await this.sessionFailureDetail(input.threadId, prefetchedFailed)) : null;
+    const progress = includeProgress && result.state === "pending" && rawDetail !== null
+      ? nativeTurnProgress(rawDetail, input)
+      : null;
     return {
       ...Object.fromEntries([...keys, "turnId", "assistantMessageId", "instanceId", "model", "effort", "state", "outputText"].map((key) => [key, result[key]])),
       ...(nativeFresh ? { freshProviderContext: true, nativeContextGeneration: result.nativeContextGeneration } : (warmupFresh ?? {})),
       ...(typed ?? {}),
       ...(failureDetail ? { failureDetail } : {}),
+      ...(progress ? { progress } : {}),
     };
   }
   async sessionFailureDetail(threadId, prefetched = null) {
