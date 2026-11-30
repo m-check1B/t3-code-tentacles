@@ -27,6 +27,7 @@ import {
 } from "./pair-state.mjs";
 import { boundDoctorInventories, withoutDoctorInventories } from "./inventory-budget.mjs";
 import { ANTIGRAVITY_WARMUP_PROMPT } from "./antigravity.mjs";
+import { defaultAdoptedThreadsFile, isAdoptedThread } from "./adopted-threads.mjs";
 import { createAntigravityMcpProxy } from "./antigravity-mcp-proxy.mjs";
 import { createThreadLock, TurnInterrupter } from "./turn-interrupt.mjs";
 import { boundForPublish, MAX_PUBLISH_BYTES } from "./capabilities.mjs";
@@ -319,6 +320,7 @@ export class LoopbackRuntimeAdapter {
     originateImpl = originate,
     prepareTalkWorkspaceImpl = ensureLocalTalkWorkspace,
     allowedWorkspaces = [],
+    adoptedThreadsFile,
     workspaceHome,
     workspacePlatform,
     continueImpl = continueThread,
@@ -344,6 +346,8 @@ export class LoopbackRuntimeAdapter {
     this.prepareTalkWorkspaceImpl = prepareTalkWorkspaceImpl;
     // Owner-configured local allowlist (empty by default; never read from RPC params).
     this.allowedWorkspaces = Object.freeze(Array.isArray(allowedWorkspaces) ? [...allowedWorkspaces] : []);
+    // Local owner-only per-thread adoption grant file (never writable by remote RPC).
+    this.adoptedThreadsFile = adoptedThreadsFile ?? defaultAdoptedThreadsFile(workspaceHome);
     this.workspaceHome = workspaceHome;
     this.workspacePlatform = workspacePlatform;
     // Set by the pairer from the owner's pair offer; null admits no Jack-hosted entry.
@@ -396,6 +400,10 @@ export class LoopbackRuntimeAdapter {
       ...(this.workspacePlatform !== undefined ? { platform: this.workspacePlatform } : {}),
       allowedWorkspaces: this.allowedWorkspaces,
     });
+  }
+
+  isThreadAdopted(threadId, workspace) {
+    return isAdoptedThread(threadId, workspace, { file: this.adoptedThreadsFile });
   }
 
   rememberProjectRoots(projects) {
@@ -462,7 +470,7 @@ export class LoopbackRuntimeAdapter {
     const workspace = (typeof thread.worktreePath === "string" && thread.worktreePath !== "")
       ? thread.worktreePath
       : await this.resolveProjectRoot(thread.projectId);
-    if (!this.isWorkspaceAllowed(workspace)) {
+    if (!this.isWorkspaceAllowed(workspace) && !this.isThreadAdopted(threadId, workspace)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
     return { workspace, thread, rawDetail, threadResponse: response };
@@ -489,7 +497,7 @@ export class LoopbackRuntimeAdapter {
     const allowedThreadIds = new Set();
     for (const thread of rawThreads) {
       const workspace = await resolveThreadWorkspace(this.client, thread, projectsById ?? new Map());
-      if (!this.isWorkspaceAllowed(workspace)) continue;
+      if (!this.isWorkspaceAllowed(workspace) && !this.isThreadAdopted(thread.id, workspace)) continue;
       allowedThreads.push(thread);
       if (typeof thread.id === "string") allowedThreadIds.add(thread.id);
     }
@@ -1000,6 +1008,7 @@ export class LoopbackRuntimeAdapter {
       ...(this.jackOrigin ? BOT_CONNECTOR_CAPABILITIES : unpinned),
       jackMcpProviders: botConnectorProviders(),
       talkTurnProgress: "v1",
+      talkAdoptedThreads: "v1",
     };
     // Only T3's OpenCode 2 road (one shared server, per-request folder) is built;
     // T3 runs OpenCode below 2 through another adapter.
