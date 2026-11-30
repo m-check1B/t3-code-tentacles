@@ -81,7 +81,7 @@ test("doctor advertises only the exact agreed capability envelope", async () => 
   for (const caps of [{}, capability, exact]) {
     const runtime = new LoopbackRuntimeAdapter({ client: fake(caps), doctorImpl: async () => ({ ready: true }) });
     const result = await runtime.doctorStatus();
-    assert.deepEqual(result.capabilities, caps === exact ? { ...exact, turnInterrupt: "turn-interrupt-v1", ...UNPINNED_CAPABILITIES, talkTurnProgress: "v1" } : { talkTurnResult: null, turnInterrupt: null });
+    assert.deepEqual(result.capabilities, caps === exact ? { ...exact, turnInterrupt: "turn-interrupt-v1", ...UNPINNED_CAPABILITIES, talkTurnProgress: "v1", talkAdoptedThreads: "v1" } : { talkTurnResult: null, turnInterrupt: null });
   }
 });
 test("exact result forwards only actual applied context receipt and rejects the wrong generation", async () => {

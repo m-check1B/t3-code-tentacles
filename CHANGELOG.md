@@ -6,6 +6,11 @@ All notable changes to this project are documented here.
 
 - Add negotiated `talkTurnProgress: "v1"` live streaming text tail (16 KiB UTF-8-safe) and safe step summary on pending `turn-result` calls when `includeProgress: true` is requested.
 
+## [0.5.0-jack.32] - 2026-11-30
+
+### Added
+- Local owner-only external T3 thread adoption (`src/adopted-threads.mjs`, `talkAdoptedThreads: "v1"` capability): fail-closed `~/.tentacles/adopted-threads.json` (0600, non-symlink, never RPC-writable) checked by `readScopedThread` and `seats` so an Agent Jack Bot can continue a user-chosen existing T3 thread without exposing sibling threads or cloud-uploading external thread titles.
+
 ## [Unreleased]
 
 ### Fixed
