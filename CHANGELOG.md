@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## [0.5.0-jack.33] - 2026-12-01
+
+### Added
+- Harness² substrate foundation (`src/harness-canonical.mjs`, `src/harness-surface.mjs`, `src/harness-compiler.mjs`, `src/harness-trajectory.mjs`, `src/harness-materialise.mjs`, `src/harness-probe-env.mjs`, `src/harness-probe-exec.mjs`): Python-parity canonical SHA-256, per-lab capability descriptors (`substrateCaps/v1`), deterministic L0-pinned per-lab compiler, redacted trajectory projection over `thread-events.mjs` journals, atomic `O_NOFOLLOW` workspace materialiser with user-safe rollback, `0o700` isolated probe environments (`claudeAgent --setting-sources=project,local`), end-to-end isolated probe execution with guaranteed `finally` cleanup, and opt-in pairer RPCs (`harness-surface`, `harness-trajectory`, `harness-materialise`, `harness-probe`).
+
 ## 0.5.0-jack.31
 
 - Add negotiated `talkTurnProgress: "v1"` live streaming text tail (16 KiB UTF-8-safe) and safe step summary on pending `turn-result` calls when `includeProgress: true` is requested.

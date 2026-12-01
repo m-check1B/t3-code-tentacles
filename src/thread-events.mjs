@@ -638,3 +638,54 @@ export function threadArtifact(params, { directory = DEFAULT_THREAD_EVENTS_DIREC
     contentBase64: chunk.toString("base64"), sha256: event.payload.sha256,
     nextOffset: offset + chunk.length };
 }
+
+/**
+ * Pure read-only journal reader for Harness² trajectory export.
+ * Never creates directories, never migrates or rewrites disk state, and strips
+ * any legacy inline `contentBase64` from artifact events in memory.
+ */
+export function readThreadJournal(threadId, {
+  directory = DEFAULT_THREAD_EVENTS_DIRECTORY,
+  afterSequence = 0,
+  maxJournalBytes = MAX_JOURNAL_BYTES,
+} = {}) {
+  if (!UUID.test(threadId)) throw new Error("Invalid thread identity");
+  if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
+    throw new Error("Invalid thread-events cursor");
+  }
+  let dirStat;
+  try { dirStat = fs.lstatSync(directory); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || !privateModeOk(dirStat.mode)
+    || (process.getuid && dirStat.uid !== process.getuid())) {
+    throw new Error("Invalid thread journal directory");
+  }
+  const file = path.join(directory, `${threadId}.json`);
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !privateModeOk(stat.mode)
+      || (process.getuid && stat.uid !== process.getuid()) || stat.size > maxJournalBytes) {
+      throw new Error("Invalid thread journal file");
+    }
+    const data = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (!Array.isArray(data) || data.some((event, index) => !record(event) || event.sequence !== index + 1)) {
+      throw new Error("Invalid thread journal sequence");
+    }
+    const events = [];
+    for (const event of data) {
+      if (event.sequence <= afterSequence) continue;
+      if (event.kind === "artifact" && record(event.payload) && typeof event.payload.contentBase64 === "string") {
+        const { contentBase64: _stripped, ...safePayload } = event.payload;
+        events.push({ ...event, payload: safePayload });
+      } else {
+        events.push(event);
+      }
+    }
+    return events;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
