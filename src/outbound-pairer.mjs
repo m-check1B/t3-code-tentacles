@@ -8,7 +8,11 @@ import {
 import { BOT_CONNECTOR_REFUSALS } from "./bot-connector-refusals.mjs";
 import { admitBotConnectors, BOT_CONNECTOR_CAPABILITIES, BOT_CONNECTOR_PARAM_KEYS, botConnectorProviders, checkBotConnectorPaths, checkCodexAncestorLayers, codexHomeAllowed, checkCodexLaunchArgs, checkCodexServerNames, codexOuterFiles, commitCodexTrust, readT3ServiceEnv, connectorsNeedRestart, GROK_TRUST_MARKER, grokHomeFor, planGrokTrust, planGrokUntrust, pinnedJackOrigin, planCodexTrust, requireBotWorkspace, writeBotConnectors, writePrivate } from "./bot-connectors.mjs";
 import { privateModeOk } from "./platform.mjs";
-import { threadEvents, threadArtifact } from "./thread-events.mjs";
+import { threadEvents, threadArtifact, readThreadJournal } from "./thread-events.mjs";
+import { getSubstrateCaps, listSubstrateCaps } from "./harness-surface.mjs";
+import { buildTrajectoryFromEvents } from "./harness-trajectory.mjs";
+import { materialiseHarness } from "./harness-materialise.mjs";
+import { executeHarnessProbe } from "./harness-probe-exec.mjs";
 import { refusalOf } from "./refusal-codes.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -40,6 +44,7 @@ export const SPHERE_ABILITY = "desktop.use";
 // (jack_pairing.py _valid_rpc_capabilities), so a new method needs a Sphere
 // release first. Additive data rides an existing answer (KRA-7369).
 export const REMOTE_RPC_METHODS = Object.freeze(["seats", "originate", "continue", "doctor-status", "turn-result", "thread-events", "thread-artifact"]);
+export const HARNESS_RPC_METHODS = Object.freeze(["harness-surface", "harness-trajectory", "harness-materialise", "harness-probe"]);
 
 const offerSecrets = new WeakMap();
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -320,6 +325,11 @@ export class LoopbackRuntimeAdapter {
     originateImpl = originate,
     prepareTalkWorkspaceImpl = ensureLocalTalkWorkspace,
     allowedWorkspaces = [],
+    allowedHarnessRoots = [],
+    probeRootDir = null,
+    runProbeTurnImpl = null,
+    probeAllowedEnvKeys = [],
+    probeBaseEnv,
     adoptedThreadsFile,
     workspaceHome,
     workspacePlatform,
@@ -346,6 +356,21 @@ export class LoopbackRuntimeAdapter {
     this.prepareTalkWorkspaceImpl = prepareTalkWorkspaceImpl;
     // Owner-configured local allowlist (empty by default; never read from RPC params).
     this.allowedWorkspaces = Object.freeze(Array.isArray(allowedWorkspaces) ? [...allowedWorkspaces] : []);
+    this.allowedHarnessRoots = Object.freeze(Array.isArray(allowedHarnessRoots) ? [...allowedHarnessRoots] : []);
+    // Owner-configured opt-in isolated probe execution settings (disabled by default; never read from RPC params).
+    this.probeRootDir = typeof probeRootDir === "string" && probeRootDir.length > 0 ? probeRootDir : null;
+    this.runProbeTurnImpl = typeof runProbeTurnImpl === "function" ? runProbeTurnImpl : null;
+    this.probeAllowedEnvKeys = Object.freeze(
+      Array.isArray(probeAllowedEnvKeys)
+        ? probeAllowedEnvKeys.map((key) => {
+          if (typeof key !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key)) {
+            throw new Error(`Invalid probeAllowedEnvKeys entry: ${String(key)}`);
+          }
+          return key;
+        })
+        : [],
+    );
+    this.probeBaseEnv = probeBaseEnv;
     // Local owner-only per-thread adoption grant file (never writable by remote RPC).
     this.adoptedThreadsFile = adoptedThreadsFile ?? defaultAdoptedThreadsFile(workspaceHome);
     this.workspaceHome = workspaceHome;
@@ -976,6 +1001,156 @@ export class LoopbackRuntimeAdapter {
     return this.threadEventsImpl(this.client, input, options);
   }
 
+  requireHarnessWorkspaceInScope(workspaceDir) {
+    if (typeof workspaceDir !== "string" || workspaceDir.length === 0 || workspaceDir.length > 1024
+      || /[\u0000-\u001f\u007f]/.test(workspaceDir)
+      || !path.isAbsolute(workspaceDir)
+      || path.normalize(workspaceDir) !== workspaceDir
+      || (workspaceDir.length > 1 && /[\\/]$/.test(workspaceDir))) {
+      throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    }
+    let realWorkspace;
+    try {
+      const stat = fs.lstatSync(workspaceDir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(REMOTE_WORKSPACE_REFUSAL);
+      realWorkspace = fs.realpathSync(workspaceDir);
+    } catch {
+      throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    }
+    if (this.isWorkspaceAllowed(workspaceDir)) return realWorkspace;
+
+    const noSymlinkBetween = (baseDir, targetDir) => {
+      const rel = path.relative(baseDir, targetDir);
+      if (rel === "") return true;
+      if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+      let current = baseDir;
+      for (const segment of rel.split(path.sep)) {
+        if (!segment || segment === "." || segment === "..") return false;
+        current = path.join(current, segment);
+        const segStat = fs.lstatSync(current);
+        if (segStat.isSymbolicLink() || !segStat.isDirectory()) return false;
+      }
+      return true;
+    };
+
+    const allowedRoots = [...this.allowedWorkspaces, ...this.allowedHarnessRoots];
+    for (const root of allowedRoots) {
+      if (typeof root !== "string" || root.length === 0 || !path.isAbsolute(root) || path.normalize(root) !== root) {
+        continue;
+      }
+      try {
+        const rootStat = fs.lstatSync(root);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+        const realRoot = fs.realpathSync(root);
+        const insideReal = realWorkspace === realRoot || realWorkspace.startsWith(`${realRoot}${path.sep}`);
+        if (!insideReal) continue;
+        const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+        const realPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+        if ((workspaceDir === root || workspaceDir.startsWith(rootPrefix)) && noSymlinkBetween(root, workspaceDir)) {
+          return realWorkspace;
+        }
+        if ((workspaceDir === realRoot || workspaceDir.startsWith(realPrefix)) && noSymlinkBetween(realRoot, workspaceDir)) {
+          return realWorkspace;
+        }
+      } catch {
+        continue;
+      }
+    }
+    throw new Error(REMOTE_WORKSPACE_REFUSAL);
+  }
+
+  harnessSurface(params = {}) {
+    const input = requireRecord(params ?? {}, "harness-surface params");
+    const unknown = Object.keys(input).find((key) => key !== "driver");
+    if (unknown) throw new Error(`harness-surface does not accept remote parameter ${unknown}`);
+    const probeEnabled = Boolean(this.probeRootDir && this.runProbeTurnImpl);
+    if (input.driver !== undefined && input.driver !== null) {
+      return getSubstrateCaps(input.driver, { probeEnabled });
+    }
+    return listSubstrateCaps({ probeEnabled });
+  }
+
+  async harnessTrajectory(params) {
+    const input = requireRecord(params, "harness-trajectory params");
+    const allowedKeys = new Set(["threadId", "turnId", "probeRunId", "maxBytes", "maxExcerptChars", "afterSequence"]);
+    const unknown = Object.keys(input).find((key) => !allowedKeys.has(key));
+    if (unknown) throw new Error(`harness-trajectory does not accept remote parameter ${unknown}`);
+    await this.requireThreadInScope(input.threadId);
+    const afterSequence = input.afterSequence ?? 0;
+    const events = readThreadJournal(input.threadId, {
+      directory: this.threadEventsDirectory,
+      afterSequence,
+    });
+    return buildTrajectoryFromEvents({
+      threadId: input.threadId,
+      ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+      ...(input.probeRunId !== undefined ? { probeRunId: input.probeRunId } : {}),
+      ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      ...(input.maxExcerptChars !== undefined ? { maxExcerptChars: input.maxExcerptChars } : {}),
+      afterSequence,
+      events,
+      ...(this.workspaceHome !== undefined ? { home: this.workspaceHome } : {}),
+    });
+  }
+
+  harnessMaterialise(params) {
+    const input = requireRecord(params, "harness-materialise params");
+    const allowedKeys = new Set(["workspaceDir", "compiled", "dryRun", "allowOverwriteUntracked"]);
+    const unknown = Object.keys(input).find((key) => !allowedKeys.has(key));
+    if (unknown) throw new Error(`harness-materialise does not accept remote parameter ${unknown}`);
+    const dryRun = input.dryRun === undefined ? true : input.dryRun;
+    const allowOverwriteUntracked = input.allowOverwriteUntracked === undefined ? false : input.allowOverwriteUntracked;
+    if (typeof dryRun !== "boolean") throw new Error("harness-materialise dryRun must be a boolean");
+    if (typeof allowOverwriteUntracked !== "boolean") {
+      throw new Error("harness-materialise allowOverwriteUntracked must be a boolean");
+    }
+    const realWorkspaceDir = this.requireHarnessWorkspaceInScope(input.workspaceDir);
+    return materialiseHarness({
+      workspaceDir: realWorkspaceDir,
+      compiled: input.compiled,
+      dryRun,
+      allowOverwriteUntracked,
+    });
+  }
+
+  async harnessProbe(params) {
+    const input = requireRecord(params, "harness-probe params");
+    const allowedKeys = new Set(["grant", "compiled", "allowedEnvKeys"]);
+    const unknown = Object.keys(input).find((key) => !allowedKeys.has(key));
+    if (unknown) throw new Error(`harness-probe does not accept remote parameter ${unknown}`);
+    if (!this.probeRootDir || typeof this.runProbeTurnImpl !== "function") {
+      throw new Error("harness-probe is not configured on this host");
+    }
+
+    let requestedEnvKeys = [];
+    if (input.allowedEnvKeys !== undefined) {
+      if (!Array.isArray(input.allowedEnvKeys)) {
+        throw new Error("harness-probe allowedEnvKeys must be an array");
+      }
+      for (const key of input.allowedEnvKeys) {
+        if (typeof key !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key)) {
+          throw new Error("harness-probe allowedEnvKeys contains an invalid key");
+        }
+      }
+      requestedEnvKeys = input.allowedEnvKeys;
+    }
+
+    // Strict intersection with owner-configured adapter allowlist so remote callers
+    // can never request ambient master secrets unless explicitly permitted on this host.
+    const adapterAllow = new Set(this.probeAllowedEnvKeys);
+    const effectiveAllowedEnvKeys = [...new Set(requestedEnvKeys.filter((key) => adapterAllow.has(key)))];
+
+    return await executeHarnessProbe({
+      grant: input.grant,
+      compiled: input.compiled,
+      probeRootDir: this.probeRootDir,
+      baseEnv: this.probeBaseEnv ?? process.env,
+      allowedEnvKeys: effectiveAllowedEnvKeys,
+      runDriverTurn: this.runProbeTurnImpl,
+      nowMs: this.now(),
+    });
+  }
+
   refreshModels() {
     // Coalesce concurrent heartbeat/picker probes, never retain a completed
     // pair-time catalog. Each subsequent call reads the current T3 snapshot.
@@ -1244,11 +1419,15 @@ export const REFUSAL_CODES_VERSION = "v1";
 const REFUSAL_CODE_METHODS = new Set(["originate", "continue"]);
 
 export class RemoteRpcShim {
-  constructor(runtime, { enableInterrupt = false, onRefusal = () => {} } = {}) {
+  constructor(runtime, { enableInterrupt = false, enableHarness = false, onRefusal = () => {} } = {}) {
     if (!runtime) throw new Error("Remote RPC shim requires a runtime");
     this.runtime = runtime;
     this.onRefusal = onRefusal;
-    this.rpcMethods = Object.freeze([...REMOTE_RPC_METHODS, ...(enableInterrupt === true ? ["interrupt"] : [])]);
+    this.rpcMethods = Object.freeze([
+      ...REMOTE_RPC_METHODS,
+      ...(enableInterrupt === true ? ["interrupt"] : []),
+      ...(enableHarness === true ? HARNESS_RPC_METHODS : []),
+    ]);
   }
 
   async handle(message) {
@@ -1264,7 +1443,16 @@ export class RemoteRpcShim {
       if (REFUSAL_CODE_METHODS.has(message.method) && params.refusalCodes === REFUSAL_CODES_VERSION) {
         ({ refusalCodes: wantsCode, ...params } = params);
       }
-      const method = ({ "doctor-status": "doctorStatus", "turn-result": "turnResult", "thread-events": "threadEvents", "thread-artifact": "threadArtifact" })[message.method] ?? message.method;
+      const method = ({
+        "doctor-status": "doctorStatus",
+        "turn-result": "turnResult",
+        "thread-events": "threadEvents",
+        "thread-artifact": "threadArtifact",
+        "harness-surface": "harnessSurface",
+        "harness-trajectory": "harnessTrajectory",
+        "harness-materialise": "harnessMaterialise",
+        "harness-probe": "harnessProbe",
+      })[message.method] ?? message.method;
       if (typeof this.runtime[method] !== "function") throw new Error("Runtime method is unavailable");
       let result;
       try { result = await this.runtime[method](params); } catch (error) {
@@ -1354,6 +1542,7 @@ export class OutboundPairer {
   constructor({
     runtime,
     enableInterrupt = false,
+    enableHarness = false,
     WebSocketImpl = globalThis.WebSocket,
     pairStateFile = DEFAULT_PAIR_STATE_FILE,
     handshakeTimeoutMs = 15_000,
@@ -1381,7 +1570,7 @@ export class OutboundPairer {
     }
     reconnectDelayMs(0, { baseMs: reconnectBaseMs, capMs: reconnectCapMs, random: () => 0 });
     if (typeof random !== "function") throw new Error("Reconnect jitter source must be a function");
-    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
+    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, enableHarness, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
     this.runtime = runtime;
     this.WebSocketImpl = WebSocketImpl;
     this.pairStateFile = pairStateFile;
