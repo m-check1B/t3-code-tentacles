@@ -14,9 +14,9 @@ import { buildTrajectoryFromEvents } from "./harness-trajectory.mjs";
 import { materialiseHarness } from "./harness-materialise.mjs";
 import { executeHarnessProbe } from "./harness-probe-exec.mjs";
 import { refusalOf } from "./refusal-codes.mjs";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { continueThread, doctor, labVersion, originate, probeTalkCapabilities } from "./bridge.mjs";
+import { continueThread, doctor, labVersion, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
 import { requireFreshFlags, requireFreshProviderContext } from "./fresh-provider-context.mjs";
 import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus } from "./orchestrate.mjs";
 import { classifyFailure } from "./failure-codes.mjs";
@@ -30,7 +30,7 @@ import {
   writePairPresence,
 } from "./pair-state.mjs";
 import { boundDoctorInventories, withoutDoctorInventories } from "./inventory-budget.mjs";
-import { ANTIGRAVITY_WARMUP_PROMPT } from "./antigravity.mjs";
+import { ANTIGRAVITY_WARMUP_PROMPT, antigravityRealTurnIds, antigravityWarmupKey } from "./antigravity.mjs";
 import { defaultAdoptedThreadsFile, isAdoptedThread } from "./adopted-threads.mjs";
 import { createAntigravityMcpProxy } from "./antigravity-mcp-proxy.mjs";
 import { createThreadLock, TurnInterrupter } from "./turn-interrupt.mjs";
@@ -45,6 +45,8 @@ export const SPHERE_ABILITY = "desktop.use";
 // release first. Additive data rides an existing answer (KRA-7369).
 export const REMOTE_RPC_METHODS = Object.freeze(["seats", "originate", "continue", "doctor-status", "turn-result", "thread-events", "thread-artifact"]);
 export const HARNESS_RPC_METHODS = Object.freeze(["harness-surface", "harness-trajectory", "harness-materialise", "harness-probe"]);
+// Opt-in like interrupt: advertised only once Sphere knows the method.
+export const ORIGINATE_LOOKUP_RPC_METHOD = "originate-lookup";
 
 const offerSecrets = new WeakMap();
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -63,7 +65,7 @@ const ORIGINATE_PARAM_KEYS = new Set([
   "workspace", "title", "message", "instanceId", "model", "options", "budget", "runtimeMode", "idempotencyKey", "freshProviderContext", "fixedTitle", ...BOT_CONNECTOR_PARAM_KEYS,
 ]);
 const CONTINUE_PARAM_KEYS = new Set([
-  "threadId", "message", "instanceId", "model", "options", "budget", "runtimeMode", "turnCommandId", "messageId", "freshProviderContext", ...BOT_CONNECTOR_PARAM_KEYS,
+  "threadId", "message", "instanceId", "model", "options", "budget", "runtimeMode", "turnCommandId", "messageId", "freshProviderContext", "deliveryIntent", ...BOT_CONNECTOR_PARAM_KEYS,
 ]);
 
 // `<decided_at>\n<Grok home>\n` (older markers: the first line only); anything else is no marker.
@@ -312,17 +314,13 @@ function projectRootsMap(projects) {
   return map;
 }
 
-function deterministicUuid(seed) {
-  const hex = createHash("sha256").update(seed).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
 export class LoopbackRuntimeAdapter {
   constructor({
     client,
     pairStateFile = DEFAULT_PAIR_STATE_FILE,
     observeImpl = observe,
     originateImpl = originate,
+    originateLookupImpl = originateLookup,
     prepareTalkWorkspaceImpl = ensureLocalTalkWorkspace,
     allowedWorkspaces = [],
     allowedHarnessRoots = [],
@@ -353,6 +351,7 @@ export class LoopbackRuntimeAdapter {
     this.pairStateFile = pairStateFile;
     this.observeImpl = observeImpl;
     this.originateImpl = originateImpl;
+    this.originateLookupImpl = originateLookupImpl;
     this.prepareTalkWorkspaceImpl = prepareTalkWorkspaceImpl;
     // Owner-configured local allowlist (empty by default; never read from RPC params).
     this.allowedWorkspaces = Object.freeze(Array.isArray(allowedWorkspaces) ? [...allowedWorkspaces] : []);
@@ -716,11 +715,7 @@ export class LoopbackRuntimeAdapter {
 
   async originateWarmAntigravity(admitted) {
     const needsFresh = admitted.freshProviderContext === true;
-    const warmupKey = typeof admitted.idempotencyKey === "string"
-      ? (admitted.idempotencyKey.length <= 249
-        ? `${admitted.idempotencyKey}:warmup`
-        : `warmup:${createHash("sha256").update(admitted.idempotencyKey).digest("hex")}`)
-      : undefined;
+    const warmupKey = typeof admitted.idempotencyKey === "string" ? antigravityWarmupKey(admitted.idempotencyKey) : undefined;
     const warmup = await this.originateImpl(this.client, {
       ...admitted,
       message: ANTIGRAVITY_WARMUP_PROMPT,
@@ -745,12 +740,7 @@ export class LoopbackRuntimeAdapter {
       }
     }
     if (warmed) this.warmAntigravityThreads.add(warmup.threadId);
-    const deterministicIds = typeof admitted.idempotencyKey === "string"
-      ? {
-        turnCommandId: deterministicUuid(`antigravity-real-cmd:${admitted.idempotencyKey}`),
-        messageId: deterministicUuid(`antigravity-real-msg:${admitted.idempotencyKey}`),
-      }
-      : {};
+    const deterministicIds = typeof admitted.idempotencyKey === "string" ? antigravityRealTurnIds(admitted.idempotencyKey) : {};
     if (needsFresh && freshProof && deterministicIds.messageId && deterministicIds.turnCommandId) {
       this.recordFreshAntigravityWarmupReceipt(
         warmup.threadId,
@@ -880,6 +870,25 @@ export class LoopbackRuntimeAdapter {
     return written;
   }
 
+  // Read-only: replays the ids an idempotent originate allocated, never creates
+  // anything. Like every other RPC it answers only for this computer's allowed
+  // workspaces; an entry elsewhere (a local CLI originate) is reported as not
+  // found. An optional `workspace` must also match the entry's own.
+  originateLookup(params) {
+    const input = requireRecord(params, "originate-lookup params");
+    const keys = Object.keys(input);
+    if (!Object.hasOwn(input, "idempotencyKey") || keys.some((key) => key !== "idempotencyKey" && key !== "workspace")) {
+      throw new Error("originate-lookup requires idempotencyKey (optional workspace)");
+    }
+    if (Object.hasOwn(input, "workspace") && (typeof input.workspace !== "string" || input.workspace === "")) throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    const { workspace, ...found } = this.originateLookupImpl({ idempotencyKey: input.idempotencyKey });
+    if (!found.found) return found;
+    if (!this.isWorkspaceAllowed(workspace) || (Object.hasOwn(input, "workspace") && input.workspace !== workspace)) {
+      return { found: false, idempotencyKey: found.idempotencyKey };
+    }
+    return found;
+  }
+
   continue(params) {
     const { params: input, servers, scope } = admitBotConnectors(fullAccessParams(params, "continue", CONTINUE_PARAM_KEYS), { jackOrigin: this.jackOrigin });
     requireContinueSelection({ instanceId: input.instanceId, model: input.model, options: input.options, budget: input.budget });
@@ -921,7 +930,12 @@ export class LoopbackRuntimeAdapter {
             }
             return written;
           }
-          if (moveFreshToWarmup || this.isAntigravityCold(input.threadId, scoped.thread, { restarted })) {
+          // A thread with an active turn has a live session, so it is not cold; a
+          // warm-up sent now would join or queue behind that turn and could time
+          // out under the thread lock. A fresh-context warm-up still runs: T3
+          // always queues a fresh turn as a run of its own.
+          const busy = ["starting", "running"].includes(scoped.thread?.session?.status);
+          if (moveFreshToWarmup || (!busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted }))) {
             this.warmAntigravityThreads.delete(input.threadId);
             const warmupParams = {
               threadId: input.threadId,
@@ -1243,7 +1257,7 @@ export class LoopbackRuntimeAdapter {
     const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
     const legacyBody = { threadId: input.threadId, messageId: input.messageId, turnCommandId: input.turnCommandId };
     const result = rawDetail !== null
-      ? nativeTurnResult(rawDetail, input)
+      ? nativeTurnResult(rawDetail, input, { now: this.now() })
       : (typeof this.client.turnResult === "function"
         ? await this.client.turnResult(legacyBody)
         : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: legacyBody }));
@@ -1290,6 +1304,8 @@ export class LoopbackRuntimeAdapter {
     return {
       ...Object.fromEntries([...keys, "turnId", "assistantMessageId", "instanceId", "model", "effort", "state", "outputText"].map((key) => [key, result[key]])),
       ...(nativeFresh ? { freshProviderContext: true, nativeContextGeneration: result.nativeContextGeneration } : (warmupFresh ?? {})),
+      // Steered into an active run: turnId is that run's, so callers track it, not a new one.
+      ...(result.deliveredAs === "steer" ? { deliveredAs: "steer" } : {}),
       ...(typed ?? {}),
       ...(failureDetail ? { failureDetail } : {}),
       ...(progress ? { progress } : {}),
@@ -1419,7 +1435,7 @@ export const REFUSAL_CODES_VERSION = "v1";
 const REFUSAL_CODE_METHODS = new Set(["originate", "continue"]);
 
 export class RemoteRpcShim {
-  constructor(runtime, { enableInterrupt = false, enableHarness = false, onRefusal = () => {} } = {}) {
+  constructor(runtime, { enableInterrupt = false, enableHarness = false, enableOriginateLookup = false, onRefusal = () => {} } = {}) {
     if (!runtime) throw new Error("Remote RPC shim requires a runtime");
     this.runtime = runtime;
     this.onRefusal = onRefusal;
@@ -1427,6 +1443,7 @@ export class RemoteRpcShim {
       ...REMOTE_RPC_METHODS,
       ...(enableInterrupt === true ? ["interrupt"] : []),
       ...(enableHarness === true ? HARNESS_RPC_METHODS : []),
+      ...(enableOriginateLookup === true ? [ORIGINATE_LOOKUP_RPC_METHOD] : []),
     ]);
   }
 
@@ -1452,6 +1469,7 @@ export class RemoteRpcShim {
         "harness-trajectory": "harnessTrajectory",
         "harness-materialise": "harnessMaterialise",
         "harness-probe": "harnessProbe",
+        "originate-lookup": "originateLookup",
       })[message.method] ?? message.method;
       if (typeof this.runtime[method] !== "function") throw new Error("Runtime method is unavailable");
       let result;
@@ -1543,6 +1561,7 @@ export class OutboundPairer {
     runtime,
     enableInterrupt = false,
     enableHarness = false,
+    enableOriginateLookup = false,
     WebSocketImpl = globalThis.WebSocket,
     pairStateFile = DEFAULT_PAIR_STATE_FILE,
     handshakeTimeoutMs = 15_000,
@@ -1570,7 +1589,7 @@ export class OutboundPairer {
     }
     reconnectDelayMs(0, { baseMs: reconnectBaseMs, capMs: reconnectCapMs, random: () => 0 });
     if (typeof random !== "function") throw new Error("Reconnect jitter source must be a function");
-    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, enableHarness, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
+    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, enableHarness, enableOriginateLookup, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
     this.runtime = runtime;
     this.WebSocketImpl = WebSocketImpl;
     this.pairStateFile = pairStateFile;

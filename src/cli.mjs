@@ -20,6 +20,7 @@ import {
   installPiProvider,
   originate,
   originateDefaultModel,
+  originateLookup,
   removeDeepSeekProvider,
   removeCodexAppProvider,
   removeKimiProvider,
@@ -86,7 +87,7 @@ export const KNOWN_COMMANDS = new Set([
   "reauth", "doctor", "pair", "install-provider", "remove-provider", "install-pi-provider", "remove-pi-provider",
   "install-deepseek-provider", "remove-deepseek-provider", "install-kimi-provider", "remove-kimi-provider",
   "install-codex-app-provider", "remove-codex-app-provider",
-  "restore-native-grok", "use-native-grok-cached-auth", "observe", "report", "act", "orchestrate", "originate", "watch",
+  "restore-native-grok", "use-native-grok-cached-auth", "observe", "report", "act", "orchestrate", "originate", "originate-lookup", "watch",
   "install-service", "service-status", "restart-service", "uninstall-service", "capabilities",
 ]);
 
@@ -123,7 +124,7 @@ export function parseArgs(argv) {
     if (command === "originate" && !ORIGINATE_OPTION_KEYS.has(key)) {
       throw new Error(`Unknown originate option --${key}; run tentacles help for supported options`);
     }
-    if (key === "help" || key === "once" || key === "allow-all-projects" || key === "no-wait" || key === "json" || key === "no-labs" || key === "enable-interrupt") {
+    if (key === "help" || key === "once" || key === "allow-all-projects" || key === "no-wait" || key === "json" || key === "no-labs" || key === "enable-interrupt" || key === "enable-originate-lookup") {
       options[key] = true;
       continue;
     }
@@ -256,7 +257,7 @@ Usage:
   tentacles reauth --computer NAME [--t3-bin /remote/t3] [--t3-home /remote/.t3]
   tentacles doctor [--json] [--models summary|full] [--responds all|LAB,LAB] [--responds-timeout SECONDS]
   tentacles capabilities scan [--json] [--no-labs]
-  tentacles pair --pair-file OWNER_ONLY_JSON --machine-id SPHERE_MACHINE_ID [--pair-state-file PATH] [--enable-interrupt] [--allow-workspace DIR]
+  tentacles pair --pair-file OWNER_ONLY_JSON --machine-id SPHERE_MACHINE_ID [--pair-state-file PATH] [--enable-interrupt] [--enable-originate-lookup] [--allow-workspace DIR]
   tentacles install-provider [--instance hermes] [--profile default] [--model MODEL]
   tentacles remove-provider [--instance hermes]
   tentacles install-codex-app-provider [--instance codex-app] [--codex-app-bin PATH]
@@ -274,6 +275,7 @@ Usage:
   tentacles act --intent '{...}' [--intent-file PATH] [--no-wait]
   tentacles orchestrate --intent-file PATH [--no-wait]
   tentacles originate --workspace PATH --title TITLE --message TEXT --runtime-mode ${RUNTIME_MODES.join("|")} [--idempotency-key KEY] [--instance ${ORIGINATE_LABS.join("|")}] [--model MODEL] [--budget low|medium|high] [--option id=value]
+  tentacles originate-lookup --idempotency-key KEY [--state-file PATH]
   tentacles watch --once --allow-all-projects [--profile PROFILE] [--instance INSTANCE]
   tentacles watch --allow-all-projects [--interval 2000] [--state-file PATH] [--max-messages 10]
   tentacles install-service --profile PROFILE --instance INSTANCE [service options]
@@ -392,6 +394,11 @@ async function main() {
     return;
   }
   if (!KNOWN_COMMANDS.has(command)) throw new Error(`Unknown command: ${command}\n\n${usage()}`);
+  if (command === "originate-lookup") {
+    // Read-only and local: the ledger file only, no T3 connection.
+    console.log(JSON.stringify(originateLookup({ idempotencyKey: required(options, "idempotency-key"), ...(options["state-file"] ? { stateFile: options["state-file"] } : {}) }), null, 2));
+    return;
+  }
   const reportThreadId = command === "report" ? requireFullThreadId(required(options, "thread")) : null;
   const instanceId = options.instance || DEFAULT_INSTANCE_ID;
   assertNoReservedRemovedInstance(command, instanceId);
@@ -513,6 +520,7 @@ async function main() {
       runtime,
       pairStateFile,
       enableInterrupt: options["enable-interrupt"] === true,
+      enableOriginateLookup: options["enable-originate-lookup"] === true,
       onEvent: (event) => console.error(JSON.stringify(event)),
     });
     const controller = new AbortController();

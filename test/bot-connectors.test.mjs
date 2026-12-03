@@ -1911,6 +1911,8 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
   const sent = [];
   let stuckWarmup = true;
   let cancelledWarmup = false;
+  // The thread is busy only while a warm-up it was sent is still running.
+  let warmupLive = false;
   const adapter = new LoopbackRuntimeAdapter({
     client: {
       getSettings: async () => ({}),
@@ -1919,7 +1921,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
           id,
           projectId: "proj-1",
           worktreePath: workspace,
-          session: stuckWarmup
+          session: stuckWarmup && warmupLive
             ? { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-warm" }
             : { status: "ready", providerInstanceId: "antigravity", activeTurnId: null },
         },
@@ -1939,6 +1941,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
       dispatch: async (cmd) => {
         if (cmd.type === "thread.turn.interrupt") {
           interrupted.push(cmd);
+          warmupLive = false;
           stuckWarmup = false;
           cancelledWarmup = true;
         }
@@ -1955,6 +1958,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
         await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
       }
       sent.push(params.message);
+      warmupLive = params.message === ANTIGRAVITY_WARMUP_PROMPT;
       return { threadId: params.threadId, projectId: "proj-1", messageId: params.messageId ?? "m1", turnCommandId: params.turnCommandId ?? "c1" };
     },
   });
@@ -2638,4 +2642,82 @@ test("Antigravity freshProviderContext warm-up receipt propagates on continue & 
     assert.equal(Object.hasOwn(turnRes, "freshProviderContext"), false);
     assert.equal(Object.hasOwn(turnRes, "nativeContextGeneration"), false);
   }
+});
+
+test("Slice 2: steer/queue with Jack tools on a busy thread is refused as still answering, and runs on an idle one", async () => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-steer-")));
+  fs.chmodSync(home, 0o700);
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest(), "agents", scope.agentId);
+  const threadId = "44444444-4444-4444-8444-444444444444";
+  const state = { status: "running", dispatched: [], messages: [] };
+  const adapter = new LoopbackRuntimeAdapter({
+    client: {
+      getSettings: async () => ({}),
+      protocol: async () => 2,
+      thread: async (id) => ({ thread: { id, projectId: "p", worktreePath: workspace, messages: state.messages,
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] },
+        session: state.status === "running" ? { status: "running", activeTurnId: "run-a" } : { status: state.status, activeTurnId: null } } }),
+      dispatch: async (command) => {
+        state.dispatched.push(command);
+        if (command.type === "thread.session.stop") state.status = "stopped";
+        if (command.type === "thread.turn.start") state.messages.push({ id: command.message.messageId, role: "user", text: command.message.text });
+        return {};
+      },
+      request: async () => ({ projection: { thread: { id: threadId }, runs: [{ id: "run-b", status: "running", userMessageId: "m-steer" }], messages: [] } }),
+    },
+    workspaceHome: home,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+  });
+  adapter.jackOrigin = ORIGIN;
+  const send = (deliveryIntent, messageId) => adapter.continue({ threadId, message: "also do y", runtimeMode: "full-access", messageId, turnCommandId: `c-${messageId}`, deliveryIntent, ...claude, ...connectors([jack]) });
+
+  // Jack tools rotate their token every turn, so a non-Antigravity lab must restart
+  // its session first; a busy thread cannot, and nothing reaches T3.
+  for (const intent of ["steer", "queue"]) {
+    await assert.rejects(send(intent, `m-busy-${intent}`), (error) => refusalOf(error).code === "talk.still_answering");
+  }
+  assert.deepEqual(state.dispatched, []);
+
+  state.status = "ready";
+  const result = await send("steer", "m-steer");
+  assert.deepEqual(state.dispatched.map((command) => command.type), ["thread.session.stop", "thread.turn.start"]);
+  assert.equal(state.dispatched[1].deliveryIntent, "steer");
+  assert.deepEqual(result.delivery, { requested: "steer", accepted: true, deliveredAs: "turn", turnId: "run-b", activeRunId: "run-b" });
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("Slice 2: a busy Antigravity thread gets no warm-up, even when this pairer has not seen it warm", async () => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-ag-busy-")));
+  fs.chmodSync(home, 0o700);
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest(), "agents", scope.agentId);
+  const sent = [];
+  let busy = true;
+  const adapter = new LoopbackRuntimeAdapter({
+    client: {
+      getSettings: async () => ({}),
+      thread: async (id) => ({ thread: { id, projectId: "p", worktreePath: workspace, modelSelection: { instanceId: "antigravity", model: antigravity.model },
+        session: busy ? { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-user" } : { status: "stopped", providerInstanceId: "antigravity", activeTurnId: null } } }),
+      turnResult: async (tuple) => ({ ...tuple, turnId: "run-warm", assistantMessageId: "a", instanceId: "antigravity", model: antigravity.model, effort: null, state: "succeeded", outputText: "READY" }),
+      dispatch: async () => ({}),
+    },
+    workspaceHome: home,
+    antigravityWarmupTimeoutMs: 200,
+    antigravityWarmupPollMs: 10,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
+      if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
+      sent.push(params.message);
+      return { threadId: params.threadId, projectId: "p", messageId: params.messageId ?? "m", turnCommandId: params.turnCommandId ?? "c" };
+    },
+  });
+  adapter.jackOrigin = ORIGIN;
+  assert.equal(adapter.warmAntigravityThreads.has("t-ag"), false);
+  await adapter.continue({ threadId: "t-ag", message: "steer this", deliveryIntent: "steer", ...antigravity, ...connectors([jack]) });
+  assert.deepEqual(sent, ["steer this"], "no warm-up prompt joins or queues behind the user's running turn");
+
+  // The same cold thread when idle still warms up first.
+  busy = false;
+  await adapter.continue({ threadId: "t-ag", message: "next", ...antigravity, ...connectors([jack]) });
+  assert.deepEqual(sent.slice(1), [ANTIGRAVITY_WARMUP_PROMPT, "next"]);
+  fs.rmSync(home, { recursive: true, force: true });
 });

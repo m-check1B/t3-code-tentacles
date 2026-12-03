@@ -12,14 +12,30 @@ export const V2_PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 
 // A definitive T3 RPC failure reply: the command was refused, never applied.
 export class T3RpcRejectedError extends Error {
-  constructor(tag, detail, { unknownTag = false } = {}) {
+  constructor(tag, detail, { unknownTag = false, steerReason = null } = {}) {
     super(`T3 RPC ${tag} failed: ${detail}`);
     this.name = "T3RpcRejectedError";
     this.tag = tag;
     // KRA-10175/10176: the server does not know this RPC at all, so it never
     // decoded or applied the request. Only this exact defect sets the flag.
     this.unknownTag = unknownTag === true;
+    // Slice 2: closed classification of T3 steer refusals derived before redacting
+    // the raw RPC body, so callers get deterministic codes without reflecting text.
+    this.steerReason = steerReason === "turn_already_finished" || steerReason === "steer_not_ready" ? steerReason : null;
   }
+}
+
+const STEER_EXIT_RUN_ENDED = /Target run \S+ is (?:completed|failed|interrupted|cancelled|rolled_back) and cannot be steered/;
+const STEER_EXIT_RUN_NOT_READY = /Target run \S+ is \S+ and cannot be steered|is stopping and cannot be steered|No running provider turn found|no active provider session for steering|Provider session \S+ is not active/;
+
+/** Closed steer-refusal classifier for raw T3 RPC failure exits (never returns raw body). */
+export function classifySteerRejectionExit(exit) {
+  if (exit?._tag !== "Failure") return null;
+  let text = "";
+  try { text = JSON.stringify(exit.cause ?? exit).slice(0, 4096); } catch { return null; }
+  if (STEER_EXIT_RUN_ENDED.test(text)) return "turn_already_finished";
+  if (STEER_EXIT_RUN_NOT_READY.test(text)) return "steer_not_ready";
+  return null;
 }
 
 /** True when an RPC failure exit is upstream's "Unknown request tag: <tag>" defect. */
@@ -79,7 +95,7 @@ const FIELDS = {
   "project.meta.update": ["type", "commandId", "projectId", "title", "workspaceRoot", "defaultModelSelection", "scripts"],
   "project.delete": ["type", "commandId", "projectId", "force"],
   "thread.create": ["type", "commandId", "threadId", "projectId", "title", "modelSelection", "runtimeMode", "interactionMode", "branch", "worktreePath", "createdAt"],
-  "thread.turn.start": ["type", "commandId", "threadId", "message", "modelSelection", "titleSeed", "freshProviderContext", "runtimeMode", "interactionMode", "createdAt"],
+  "thread.turn.start": ["type", "commandId", "threadId", "message", "modelSelection", "titleSeed", "freshProviderContext", "runtimeMode", "interactionMode", "deliveryIntent", "createdAt"],
   "thread.turn.interrupt": [...SIMPLE, "turnId"],
   "thread.approval.respond": [...SIMPLE, "requestId", "decision"],
   "thread.user-input.respond": [...SIMPLE, "requestId", "answers"],
@@ -102,6 +118,7 @@ const MESSAGE_FIELDS = new Set(["messageId", "role", "text", "attachments"]);
 // T3 records Tentacles-originated work as user work from a non-UI client.
 const CREATION = { createdBy: "user", creationSource: "mcp" };
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const DELIVERY_INTENTS = new Set(["auto", "steer", "queue"]);
 
 const dispatchStep = (payload) => ({ method: "orchestration.dispatchCommand", payload });
 const projectStep = (payload) => ({ method: "projects.mutate", payload });
@@ -133,6 +150,8 @@ export async function translateCommand(command, { readProjection } = {}) {
         throw new T3V2UnsupportedError("freshProviderContext must be true when dispatched");
       if (!isEnum(command.runtimeMode, RUNTIME_MODES))
         throw new T3V2UnsupportedError("T3 V2 turn requires a supported runtime mode prerequisite");
+      const intent = command.deliveryIntent ?? "auto";
+      if (!isEnum(intent, DELIVERY_INTENTS)) throw new T3V2UnsupportedError("T3 V2 adapter does not know delivery intent");
       const message = command.message;
       if (!isRecord(message)) throw new T3V2UnsupportedError("T3 V2 adapter requires a turn message");
       requireKnownFields(message, MESSAGE_FIELDS, "turn message");
@@ -157,8 +176,9 @@ export async function translateCommand(command, { readProjection } = {}) {
         attachments: message.attachments ?? [],
         ...pick(command, ["modelSelection", "titleSeed", "freshProviderContext"]),
         // The server resolves steer/queue against its own serialized thread state.
-        deliveryIntent: "auto",
-        dispatchMode: { type: "start_immediately" },
+        // T3 has no "queue" intent: like its own composer, queue omits the intent
+        // and asks to run after the active turn (T3 starts it at once when idle).
+        ...(intent === "queue" ? { dispatchMode: { type: "queue_after_active" } } : { deliveryIntent: intent, dispatchMode: { type: "start_immediately" } }),
       }));
       steps.at(-1).method = PATCHED_MESSAGE_METHOD;
       return steps;
@@ -517,6 +537,61 @@ export function safeResultId(id) {
 }
 
 /**
+ * The run a user message belongs to. Its own run names it (run.userMessageId);
+ * a message T3 steered into an active run has no run of its own and carries
+ * that host run's id instead (dispatchSteerIntoRun sets message.runId).
+ */
+function runForMessage(runs, messages, messageId) {
+  const own = runs.filter((run) => run.userMessageId === messageId);
+  if (own.length > 1) throw new T3V2UnsupportedError("T3 V2 message is joined to more than one run");
+  if (own.length === 1) return { run: own[0], steered: false };
+  const row = messages.find((message) => message?.id === messageId);
+  const host = row?.role === "user" && typeof row.runId === "string" ? runs.find((run) => run.id === row.runId) : undefined;
+  return host && host.userMessageId !== messageId ? { run: host, steered: true } : { run: undefined, steered: false };
+}
+
+/**
+ * Slice 2: how T3 placed a continue message. "turn" is a run of its own,
+ * "queue" a run waiting behind active work, "steer" joined the active run
+ * (track `activeRunId`, not a new run), "pending" accepted but not yet placed
+ * (T3 may steer it once the run is ready, or queue it after a declined steer).
+ */
+export function nativeDeliveryAck(detail, { threadId, messageId }) {
+  const projection = detail?.projection;
+  if (!isRecord(projection?.thread) || projection.thread.id !== threadId) throw new T3V2UnsupportedError(`T3 V2 thread ${threadId} projection identity mismatch`);
+  const runs = validatedRuns(projection);
+  const { run, steered } = runForMessage(runs, Array.isArray(projection.messages) ? projection.messages : [], messageId);
+  const active = runs.filter((candidate) => ACTIVE_RUN.has(candidate.status) && candidate.status !== "queued").at(-1);
+  // Same id rule turn-result enforces: an id a caller cannot query is no id.
+  const safeId = (id) => typeof id === "string" && SAFE_RESULT_ID.test(id) ? id : null;
+  const activeRunId = safeId(active?.id);
+  if (!run) return { accepted: true, deliveredAs: "pending", turnId: null, activeRunId };
+  const turnId = safeId(run.id);
+  if (steered) return { accepted: true, deliveredAs: "steer", turnId, activeRunId: turnId };
+  return { accepted: true, deliveredAs: run.status === "queued" ? "queue" : "turn", turnId, activeRunId };
+}
+
+// How long a settled host run must stay without a follow-up run of the steered
+// message before its result counts as the steer's. T3 re-sends a steer the
+// provider never took (turn already completed, or steer declined) as the same
+// messageId in a run of its own, right after the host run settles.
+export const STEER_SETTLE_MS = 15_000;
+
+/**
+ * Whether a message steered into `run` is proven part of its answer:
+ * "cancelled" (Stop dropped the unread steer), "unproven" (the provider has not
+ * read it, or a follow-up run may still appear), or "delivered".
+ */
+function steerDelivery(projection, run, messageId, now) {
+  const item = (Array.isArray(projection.turnItems) ? projection.turnItems : [])
+    .filter((entry) => isRecord(entry) && entry.type === "user_message" && entry.messageId === messageId && entry.runId === run.id).at(-1);
+  if (item?.status === "cancelled") return "cancelled";
+  if (item !== undefined && item.status !== "completed") return "unproven";
+  const ended = Date.parse(run.completedAt ?? run.updatedAt ?? "");
+  return Number.isFinite(ended) && now - ended >= STEER_SETTLE_MS ? "delivered" : "unproven";
+}
+
+/**
  * KRA-10175: derive the talkTurnResult/v1 record from a V2 thread detail.
  * The join is exact: the client-generated messageId names the run
  * (run.userMessageId) and the output is that run's last settled assistant
@@ -524,15 +599,14 @@ export function safeResultId(id) {
  * does not keep the command id on the run, so turnCommandId is echoed from the
  * caller's persisted receipt, never inferred.
  */
-export function nativeTurnResult(detail, { threadId, messageId, turnCommandId }) {
+export function nativeTurnResult(detail, { threadId, messageId, turnCommandId }, { now = Date.now() } = {}) {
   const projection = detail?.projection;
   if (!isRecord(projection?.thread) || projection.thread.id !== threadId) throw new T3V2UnsupportedError(`T3 V2 thread ${threadId} projection identity mismatch`);
   const runs = validatedRuns(projection);
   const messages = Array.isArray(projection.messages) ? projection.messages : [];
-  const matches = runs.filter((run) => run.userMessageId === messageId);
-  if (matches.length > 1) throw new T3V2UnsupportedError("T3 V2 message is joined to more than one run");
-  const run = matches[0];
-  const base = { threadId, messageId, turnCommandId };
+  const { run, steered } = runForMessage(runs, messages, messageId);
+  // A steered message's answer is its host run's: same turnId and assistant message.
+  const base = { threadId, messageId, turnCommandId, ...(steered ? { deliveredAs: "steer" } : {}) };
   const empty = { turnId: null, assistantMessageId: null, instanceId: null, model: null, effort: null, outputText: null };
   if (!run) return { ...base, ...empty, state: "pending" };
   const userRow = messages.find((message) => message?.id === messageId);
@@ -548,8 +622,14 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId })
     model: typeof selection.model === "string" ? selection.model : null,
     effort,
   };
-  const fresh = run.freshContext === true ? { freshProviderContext: true, nativeContextGeneration: turnCommandId } : {};
+  // The host run's fresh context is never proof for a message steered into it.
+  const fresh = run.freshContext === true && !steered ? { freshProviderContext: true, nativeContextGeneration: turnCommandId } : {};
   let state = RUN_RESULT_STATE[run.status] ?? "pending";
+  // A host run's outcome is the steer's only once the steer is proven delivered.
+  if (steered && state !== "pending") {
+    const delivery = steerDelivery(projection, run, messageId, now);
+    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending" };
+  }
   const assistant = messages.filter((message) => message?.role === "assistant" && message.runId === run.id && message.streaming !== true && typeof message.text === "string").at(-1);
   if (state === "succeeded" && !assistant) {
     return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh };
@@ -637,11 +717,11 @@ export function nativeTurnProgress(detail, { threadId, messageId }) {
   const projection = detail?.projection;
   if (!isRecord(projection?.thread) || projection.thread.id !== threadId) return null;
   const runs = validatedRuns(projection);
-  const matches = runs.filter((run) => run.userMessageId === messageId);
-  if (matches.length !== 1) return null;
-  const run = matches[0];
-  const turnId = typeof run.id === "string" && SAFE_RESULT_ID.test(run.id) ? run.id : null;
   const messages = Array.isArray(projection.messages) ? projection.messages : [];
+  let run;
+  try { ({ run } = runForMessage(runs, messages, messageId)); } catch { return null; }
+  if (!run) return null;
+  const turnId = typeof run.id === "string" && SAFE_RESULT_ID.test(run.id) ? run.id : null;
   const assistantChunks = messages
     .filter((message) => message?.role === "assistant" && message.runId === run.id && typeof message.text === "string" && message.text.trim().length > 0)
     .map((message) => message.text);
