@@ -12,14 +12,30 @@ export const V2_PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 
 // A definitive T3 RPC failure reply: the command was refused, never applied.
 export class T3RpcRejectedError extends Error {
-  constructor(tag, detail, { unknownTag = false } = {}) {
+  constructor(tag, detail, { unknownTag = false, steerReason = null } = {}) {
     super(`T3 RPC ${tag} failed: ${detail}`);
     this.name = "T3RpcRejectedError";
     this.tag = tag;
     // KRA-10175/10176: the server does not know this RPC at all, so it never
     // decoded or applied the request. Only this exact defect sets the flag.
     this.unknownTag = unknownTag === true;
+    // Slice 2: closed classification of T3 steer refusals derived before redacting
+    // the raw RPC body, so callers get deterministic codes without reflecting text.
+    this.steerReason = steerReason === "turn_already_finished" || steerReason === "steer_not_ready" ? steerReason : null;
   }
+}
+
+const STEER_EXIT_RUN_ENDED = /Target run \S+ is (?:completed|failed|interrupted|cancelled|rolled_back) and cannot be steered/;
+const STEER_EXIT_RUN_NOT_READY = /Target run \S+ is \S+ and cannot be steered|is stopping and cannot be steered|No running provider turn found|no active provider session for steering|Provider session \S+ is not active/;
+
+/** Closed steer-refusal classifier for raw T3 RPC failure exits (never returns raw body). */
+export function classifySteerRejectionExit(exit) {
+  if (exit?._tag !== "Failure") return null;
+  let text = "";
+  try { text = JSON.stringify(exit.cause ?? exit).slice(0, 4096); } catch { return null; }
+  if (STEER_EXIT_RUN_ENDED.test(text)) return "turn_already_finished";
+  if (STEER_EXIT_RUN_NOT_READY.test(text)) return "steer_not_ready";
+  return null;
 }
 
 /** True when an RPC failure exit is upstream's "Unknown request tag: <tag>" defect. */

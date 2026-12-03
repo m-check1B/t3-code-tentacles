@@ -886,8 +886,12 @@ export async function continueThread(client, {
     } catch (error) {
       // A definitive T3 refusal was never applied, so the caller may queue it instead.
       if (deliveryIntent === "steer" && error instanceof T3RpcRejectedError) {
-        if (STEER_RUN_ENDED.test(error.message)) throw deliveryRefusal(TURN_ALREADY_FINISHED, "turn_already_finished");
-        if (STEER_RUN_NOT_READY.test(error.message)) throw deliveryRefusal(STEER_NOT_READY, "steer_not_ready");
+        if (error.steerReason === "turn_already_finished" || STEER_RUN_ENDED.test(error.message)) {
+          throw deliveryRefusal(TURN_ALREADY_FINISHED, "turn_already_finished");
+        }
+        if (error.steerReason === "steer_not_ready" || STEER_RUN_NOT_READY.test(error.message)) {
+          throw deliveryRefusal(STEER_NOT_READY, "steer_not_ready");
+        }
         throw deliveryRefusal(STEER_UNSUPPORTED, "steer_unsupported");
       }
       throw error;

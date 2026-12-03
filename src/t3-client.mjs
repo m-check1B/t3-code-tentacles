@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { requireFreshProviderContext } from "./fresh-provider-context.mjs";
 import { DEFAULT_T3_URL, DEFAULT_TOKEN_FILE, readToken, requireLoopbackUrl, tokenFileUnset } from "./config.mjs";
 import { PolicyRefusedError, policyDenialText } from "./managed-policy.mjs";
-import { archivedShellToV1, isUnknownTagError, isUnknownTagExit, nativeTurnResult, PATCHED_MESSAGE_METHOD, shellToV1, T3RpcRejectedError, threadDetailToV1, translateCommand, T3V2UnsupportedError, upstreamMessageStep, V2_PROTOCOL, V2_PROTOCOL_HEADER } from "./t3-v2.mjs";
+import { archivedShellToV1, classifySteerRejectionExit, isUnknownTagError, isUnknownTagExit, nativeTurnResult, PATCHED_MESSAGE_METHOD, shellToV1, T3RpcRejectedError, threadDetailToV1, translateCommand, T3V2UnsupportedError, upstreamMessageStep, V2_PROTOCOL, V2_PROTOCOL_HEADER } from "./t3-v2.mjs";
 
 export const TURN_RESULT_PATH = "/api/orchestration/turn-result";
 const MAX_FRESH_PROVIDERS = 32;
@@ -424,7 +424,7 @@ export class T3Client {
           // KRA-8715: T3's managed-policy sentence is the one part of a refusal that is shown.
           let denial = null;
           try { denial = policyDenialText(JSON.stringify(message.exit ?? null), { organization: this.policyOrganization }); } catch { /* unserializable exit */ }
-          finish(reject, denial ? new PolicyRefusedError(denial, { rpcTag: tag }) : new T3RpcRejectedError(tag, safeErrorBody(message.exit), { unknownTag: isUnknownTagExit(message.exit, tag) }));
+          finish(reject, denial ? new PolicyRefusedError(denial, { rpcTag: tag }) : new T3RpcRejectedError(tag, safeErrorBody(message.exit), { unknownTag: isUnknownTagExit(message.exit, tag), steerReason: classifySteerRejectionExit(message.exit) }));
         }
       });
       socket.addEventListener("error", () => finish(reject, new Error(`T3 RPC ${tag} websocket failed`)));

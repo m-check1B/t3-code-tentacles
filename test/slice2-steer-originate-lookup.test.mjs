@@ -392,3 +392,21 @@ test("an interrupt replay answers in the shape the retry asked for", async () =>
   assert.equal(Object.hasOwn(plain, "cancellation"), false);
   assert.equal(waited.cancellation, "confirmed_cancelled");
 });
+
+test("N1: classifySteerRejectionExit classifies raw T3 failure exits even when T3RpcRejectedError redacts body", async () => {
+  const { classifySteerRejectionExit, T3RpcRejectedError } = await import("../src/t3-v2.mjs");
+  const endedExit = { _tag: "Failure", cause: { _tag: "Fail", error: { message: "Target run run-1 is completed and cannot be steered" } } };
+  const notReadyExit = { _tag: "Failure", cause: { _tag: "Fail", error: { message: "Target run run-2 is waiting and cannot be steered" } } };
+  const otherExit = { _tag: "Failure", cause: { _tag: "Fail", error: { message: "secret token sk-123456" } } };
+  assert.equal(classifySteerRejectionExit(endedExit), "turn_already_finished");
+  assert.equal(classifySteerRejectionExit(notReadyExit), "steer_not_ready");
+  assert.equal(classifySteerRejectionExit(otherExit), null);
+
+  const errEnded = new T3RpcRejectedError("orchestration.dispatchCommand", "[redacted error body]", { steerReason: classifySteerRejectionExit(endedExit) });
+  assert.equal(errEnded.steerReason, "turn_already_finished");
+  assert.equal(errEnded.message.includes("completed"), false);
+
+  const errNotReady = new T3RpcRejectedError("orchestration.dispatchCommand", "[redacted error body]", { steerReason: classifySteerRejectionExit(notReadyExit) });
+  assert.equal(errNotReady.steerReason, "steer_not_ready");
+  assert.equal(errNotReady.message.includes("waiting"), false);
+});
