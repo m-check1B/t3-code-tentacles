@@ -56,7 +56,7 @@ import { inspectInstanceWebTools } from "./web-tools.mjs";
 import { codexHomeFromSettings, codexServerNames, readSmallRegularFile } from "./bot-connectors.mjs";
 import { ANTIGRAVITY_INSTANCE_ID, antigravityAction, antigravityModelAlias, antigravityRealTurnIds, antigravityWarmupKey, applyAntigravityState } from "./antigravity.mjs";
 import { nativeDeliveryAck, T3RpcRejectedError, V2_PROTOCOL } from "./t3-v2.mjs";
-import { DELIVERY_INTENT_UNSUPPORTED, STEER_UNSUPPORTED, TURN_ALREADY_FINISHED } from "./refusal-codes.mjs";
+import { DELIVERY_INTENT_UNSUPPORTED, STEER_NOT_READY, STEER_UNSUPPORTED, TURN_ALREADY_FINISHED } from "./refusal-codes.mjs";
 import { enforceManagedPolicy, isDriverAllowed, managedPolicyReport, policySummary } from "./managed-policy.mjs";
 
 const HERMES_MENTION = /(^|\s)@hermes\b/i;
@@ -787,10 +787,14 @@ async function restartIdleSession(client, threadId, turnCommandId) {
 
 // Slice 2: how a continue joins a busy thread. "auto" lets T3 decide (the
 // historical behaviour); "steer" asks T3 to steer the active run; "queue" runs
-// after it. Each refusal has one fixed text and code, and nothing was applied.
+// after it. Each refusal has one fixed text and code, and the message was not
+// applied (a runtime-mode prerequisite sent before it may have been).
 const DELIVERY_INTENTS = Object.freeze(["auto", "steer", "queue"]);
-// T3 V2's fixed dispatchSteerIntoRun causes for a run that stopped between resolve and steer.
-const STEER_RACE = /cannot be steered|No running provider turn found|no active provider session for steering|Provider session \S+ is not active/;
+// T3 V2's fixed dispatchSteerIntoRun causes. Only a terminal run status has
+// finished; the rest are a run not (or no longer) ready to take a steer:
+// preparing, starting, waiting on an approval, stopping, or between attempts.
+const STEER_RUN_ENDED = /Target run \S+ is (?:completed|failed|interrupted|cancelled|rolled_back) and cannot be steered/;
+const STEER_RUN_NOT_READY = /Target run \S+ is \S+ and cannot be steered|is stopping and cannot be steered|No running provider turn found|no active provider session for steering|Provider session \S+ is not active/;
 
 function deliveryRefusal(message, code) {
   return Object.assign(new Error(message), { code });
@@ -882,9 +886,9 @@ export async function continueThread(client, {
     } catch (error) {
       // A definitive T3 refusal was never applied, so the caller may queue it instead.
       if (deliveryIntent === "steer" && error instanceof T3RpcRejectedError) {
-        throw STEER_RACE.test(error.message)
-          ? deliveryRefusal(TURN_ALREADY_FINISHED, "turn_already_finished")
-          : deliveryRefusal(STEER_UNSUPPORTED, "steer_unsupported");
+        if (STEER_RUN_ENDED.test(error.message)) throw deliveryRefusal(TURN_ALREADY_FINISHED, "turn_already_finished");
+        if (STEER_RUN_NOT_READY.test(error.message)) throw deliveryRefusal(STEER_NOT_READY, "steer_not_ready");
+        throw deliveryRefusal(STEER_UNSUPPORTED, "steer_unsupported");
       }
       throw error;
     }
@@ -893,9 +897,12 @@ export async function continueThread(client, {
   const result = { threadId, projectId: detail.thread.projectId, messageId, turnCommandId };
   // Callers that name an intent get an ack: was it a new turn, queued, or steered into a run.
   if (deliveryIntent === undefined) return result;
-  const delivery = nativeV2
-    ? nativeDeliveryAck(await client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`), { threadId, messageId })
-    : { accepted: true, deliveredAs: "pending", turnId: null, activeRunId: null };
+  const unplaced = { accepted: true, deliveredAs: "pending", turnId: null, activeRunId: null };
+  let delivery = unplaced;
+  // The message is in T3 already; a failed ack read must not fail the continue.
+  if (nativeV2) {
+    try { delivery = nativeDeliveryAck(await client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`), { threadId, messageId }); } catch { delivery = unplaced; }
+  }
   return { ...result, delivery: { requested: deliveryIntent, ...delivery } };
 }
 
@@ -966,7 +973,7 @@ function requireIdempotencyKey(key) {
 export function originateLookup({ idempotencyKey, stateFile = DEFAULT_BRIDGE_STATE_FILE } = {}) {
   requireIdempotencyKey(idempotencyKey);
   const { originations } = loadBridgeState(stateFile).state;
-  const ids = (intent) => ({ found: true, idempotencyKey, threadId: intent.threadId, projectId: intent.projectId, messageId: intent.messageId, turnCommandId: intent.turnCommandId, createdAt: intent.createdAt ?? null });
+  const ids = (intent) => ({ found: true, idempotencyKey, workspace: intent.workspace, threadId: intent.threadId, projectId: intent.projectId, messageId: intent.messageId, turnCommandId: intent.turnCommandId, createdAt: intent.createdAt ?? null });
   if (Object.hasOwn(originations, idempotencyKey)) return { ...ids(originations[idempotencyKey]), variant: "exact" };
   const warmupKey = antigravityWarmupKey(idempotencyKey);
   if (Object.hasOwn(originations, warmupKey)) {

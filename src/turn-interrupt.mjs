@@ -43,12 +43,16 @@ export function requireInterruptParams(params) {
   return Object.hasOwn(params, "waitMs") ? { ...input, waitMs: Math.min(params.waitMs, MAX_CONFIRM_WAIT_MS) } : input;
 }
 
+// Envelopes whose Stop was dispatched, so a replay keeps that fact even when
+// the first caller did not ask for `cancellation`.
+const REQUESTED = new WeakSet();
+
 export function interruptEnvelope(input, status, outcome = null, { requested = false } = {}) {
   if (!TURN_INTERRUPT_STATUSES.includes(status)) throw new Error("Unknown interrupt status");
   const cancellation = status === "cancelled" ? "confirmed_cancelled"
     : status === "already_terminal" ? "already_idle"
       : requested ? "interrupt_requested_unconfirmed" : null;
-  return {
+  const envelope = {
     contract: TURN_INTERRUPT_CONTRACT,
     requestId: input.requestId,
     threadId: input.threadId,
@@ -63,6 +67,13 @@ export function interruptEnvelope(input, status, outcome = null, { requested = f
     // confirmed is interrupt_requested_unconfirmed (never safe to send after).
     ...(input.waitMs !== undefined ? { cancellation } : {}),
   };
+  if (requested) REQUESTED.add(envelope);
+  return envelope;
+}
+
+/** The same answer in the shape this caller asked for (with or without `cancellation`). */
+function replayFor(input, envelope) {
+  return interruptEnvelope(input, envelope.status, envelope.outcome, { requested: REQUESTED.has(envelope) });
 }
 
 function tupleKey(input) {
@@ -125,8 +136,8 @@ export class TurnInterrupter {
     if (remembered) {
       // A reused idempotency key can never retarget another turn.
       if (remembered.tuple !== tupleKey(input)) return Promise.resolve(interruptEnvelope(input, "target_mismatch"));
-      if (remembered.result) return Promise.resolve(remembered.result);
-      if (remembered.promise) return remembered.promise;
+      if (remembered.result) return Promise.resolve(replayFor(input, remembered.result));
+      if (remembered.promise) return remembered.promise.then((result) => replayFor(input, result));
     }
     const entry = { tuple: tupleKey(input), promise: null, result: null };
     const deadlineMs = Date.now() + this.totalBudgetMs;
@@ -193,6 +204,9 @@ export class TurnInterrupter {
       (current) => TERMINAL_STATES.has(current.state) || current.turnId !== null, deadlineMs);
     if (!result) return interruptEnvelope(input, "target_mismatch");
     if (TERMINAL_STATES.has(result.state)) return interruptEnvelope(input, "already_terminal", result.state);
+    // Slice 2: a steered message has no turn of its own; its turnId is the run it
+    // joined, which belongs to another receipt. Stopping it is that receipt's call.
+    if (result.deliveredAs === "steer") return interruptEnvelope(input, "target_mismatch");
     // Accepted but not started within the bound: never guess a provider turn.
     if (result.turnId === null) return interruptEnvelope(input, "unavailable");
 

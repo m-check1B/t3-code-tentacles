@@ -58,7 +58,7 @@ test("originate-lookup finds exact keys, Antigravity warm-up keys, and reports m
   const mtime = fs.statSync(stateFile).mtimeMs;
 
   assert.deepEqual(originateLookup({ idempotencyKey: "jack-talk:exact", stateFile }), {
-    found: true, idempotencyKey: "jack-talk:exact", threadId: "thread-exact", projectId: "project-exact",
+    found: true, idempotencyKey: "jack-talk:exact", workspace: "/w", threadId: "thread-exact", projectId: "project-exact",
     messageId: "msg-exact", turnCommandId: "turn-exact", createdAt: "2026-12-03T10:00:00.000Z", variant: "exact",
   });
   assert.equal(originateLookup({ idempotencyKey: "jack-talk:legacy", stateFile }).createdAt, null);
@@ -67,7 +67,7 @@ test("originate-lookup finds exact keys, Antigravity warm-up keys, and reports m
   const ag = originateLookup({ idempotencyKey: "jack-talk:ag", stateFile });
   assert.equal(antigravityWarmupKey("jack-talk:ag"), "jack-talk:ag:warmup");
   assert.deepEqual(ag, {
-    found: true, idempotencyKey: "jack-talk:ag", threadId: "thread-warm", projectId: "project-warm",
+    found: true, idempotencyKey: "jack-talk:ag", workspace: "/w", threadId: "thread-warm", projectId: "project-warm",
     ...antigravityRealTurnIds("jack-talk:ag"), createdAt: null, variant: "antigravity-warmup",
     warmupMessageId: "msg-warm", warmupTurnCommandId: "turn-warm",
   });
@@ -91,17 +91,38 @@ test("ledger validation accepts createdAt and refuses a non-string one", () => {
   assert.throws(() => writeBridgeState(state, stateFile), /originations\.k\.createdAt/);
 });
 
-test("originate-lookup RPC is opt-in, exact-parameter and read-only", async () => {
+test("originate-lookup RPC is opt-in, exact-parameter, read-only and workspace-scoped", async () => {
+  const home = fs.realpathSync(tempDir("t3-lookup-scope-"));
+  const allowed = path.join(home, "allowed");
+  fs.mkdirSync(allowed, { mode: 0o700 });
+  const entries = {
+    "jack-talk:in": { found: true, idempotencyKey: "jack-talk:in", workspace: allowed, threadId: "t-in", projectId: "p", messageId: "m", turnCommandId: "c", createdAt: null, variant: "exact" },
+    "jack-talk:cli": { found: true, idempotencyKey: "jack-talk:cli", workspace: "/Users/someone/private-project", threadId: "t-out", projectId: "p", messageId: "m", turnCommandId: "c", createdAt: null, variant: "exact" },
+  };
   const calls = [];
-  const runtime = new LoopbackRuntimeAdapter({ client: {}, originateLookupImpl: (input) => { calls.push(input); return { found: false, idempotencyKey: input.idempotencyKey }; } });
+  const runtime = new LoopbackRuntimeAdapter({
+    client: {},
+    workspaceHome: home,
+    allowedWorkspaces: [allowed],
+    originateLookupImpl: (input) => { calls.push(input); return entries[input.idempotencyKey] ?? { found: false, idempotencyKey: input.idempotencyKey }; },
+  });
   assert.equal(new RemoteRpcShim(runtime).rpcMethods.includes("originate-lookup"), false);
   const shim = new RemoteRpcShim(runtime, { enableOriginateLookup: true });
   assert.ok(shim.rpcMethods.includes("originate-lookup"));
-  const ok = await shim.handle({ version: 1, type: "rpc.request", id: "r1", method: "originate-lookup", params: { idempotencyKey: "jack-talk:1" } });
-  assert.deepEqual(ok.result, { found: false, idempotencyKey: "jack-talk:1" });
-  const extra = await shim.handle({ version: 1, type: "rpc.request", id: "r2", method: "originate-lookup", params: { idempotencyKey: "k", stateFile: "/etc/passwd" } });
-  assert.equal(extra.type, "rpc.error");
-  assert.deepEqual(calls, [{ idempotencyKey: "jack-talk:1" }]);
+  const rpc = async (params, id = "r") => shim.handle({ version: 1, type: "rpc.request", id, method: "originate-lookup", params });
+
+  const inScope = (await rpc({ idempotencyKey: "jack-talk:in" })).result;
+  assert.equal(inScope.threadId, "t-in");
+  assert.equal(Object.hasOwn(inScope, "workspace"), false, "the folder path never goes over the relay");
+  assert.equal((await rpc({ idempotencyKey: "jack-talk:in", workspace: allowed })).result.found, true);
+  // Another folder, or an entry outside this computer's scope, is indistinguishable from a miss.
+  assert.deepEqual((await rpc({ idempotencyKey: "jack-talk:in", workspace: path.join(home, "other") })).result, { found: false, idempotencyKey: "jack-talk:in" });
+  assert.deepEqual((await rpc({ idempotencyKey: "jack-talk:cli" })).result, { found: false, idempotencyKey: "jack-talk:cli" });
+  assert.deepEqual((await rpc({ idempotencyKey: "jack-talk:none" })).result, { found: false, idempotencyKey: "jack-talk:none" });
+
+  assert.equal((await rpc({ idempotencyKey: "k", stateFile: "/etc/passwd" })).type, "rpc.error");
+  assert.equal((await rpc({ idempotencyKey: "k", workspace: 5 })).type, "rpc.error");
+  assert.ok(calls.every((call) => Object.keys(call).join() === "idempotencyKey"), "only the key reaches the ledger read");
 });
 
 // ── deliveryIntent translation and ack ─────────────────────────────────────
@@ -126,32 +147,54 @@ test("delivery ack tells a new turn, a queued run, a steer and a pending placeme
   assert.deepEqual(ack([hostRun()], [{ id: "m", role: "user", text: "x", runId: HOST_RUN }]), { accepted: true, deliveredAs: "steer", turnId: HOST_RUN, activeRunId: HOST_RUN });
   assert.deepEqual(ack([hostRun()], [{ id: "m", role: "user", text: "x", runId: null }]), { accepted: true, deliveredAs: "pending", turnId: null, activeRunId: HOST_RUN });
   assert.throws(() => nativeDeliveryAck(v2Detail({ threadId: "other" }), { threadId: THREAD_ID, messageId: "m" }), /identity mismatch/);
+  // An id turn-result would refuse is never handed out.
+  assert.deepEqual(ack([{ id: "run with spaces/%", status: "running", userMessageId: "m" }], []), { accepted: true, deliveredAs: "turn", turnId: null, activeRunId: null });
 });
 
-test("turn-result joins a steered message to its host run, never with fresh-context proof", () => {
+test("turn-result reports a steer's host result only once the steer is proven delivered", () => {
   const tuple = { threadId: THREAD_ID, messageId: "m", turnCommandId: "cmd" };
+  const completedAt = "2026-12-03T10:00:00.000Z";
+  const ended = Date.parse(completedAt);
   const steeredRow = { id: "m", role: "user", text: "also do y", runId: HOST_RUN };
-  const running = nativeTurnResult(v2Detail({ runs: [hostRun()], messages: [steeredRow] }), tuple);
-  assert.equal(running.state, "pending");
-  assert.equal(running.turnId, HOST_RUN);
-  assert.equal(running.deliveredAs, "steer");
-  const done = nativeTurnResult(v2Detail({
-    runs: [hostRun("completed")],
-    messages: [steeredRow, { id: "a1", role: "assistant", text: "done x and y", runId: HOST_RUN, streaming: false }],
-  }), tuple);
-  assert.equal(done.state, "succeeded");
-  assert.equal(done.assistantMessageId, "a1");
-  assert.equal(done.outputText, "done x and y");
-  assert.equal(Object.hasOwn(done, "freshProviderContext"), false);
+  const reply = { id: "a1", role: "assistant", text: "done x and y", runId: HOST_RUN, streaming: false };
+  const steerItem = (status) => ({ id: "item-m", type: "user_message", messageId: "m", runId: HOST_RUN, status, inputIntent: "steer" });
+  const detail = ({ runStatus = "completed", items = [steerItem("completed")], extraRuns = [], messages = [steeredRow, reply] } = {}) => {
+    const value = v2Detail({ runs: [{ ...hostRun(runStatus), completedAt }, ...extraRuns], messages });
+    value.projection.turnItems = items;
+    return value;
+  };
+  const at = (detailValue, now) => nativeTurnResult(detailValue, tuple, { now });
+
+  const running = at(detail({ runStatus: "running" }), ended);
+  assert.deepEqual([running.state, running.turnId, running.deliveredAs], ["pending", HOST_RUN, "steer"]);
+  // Inside the settle window T3 may still re-send the steer as its own turn.
+  const settling = at(detail(), ended + 1_000);
+  assert.deepEqual([settling.state, settling.outputText, settling.assistantMessageId], ["pending", null, null]);
+  // The provider never read it: the host's answer is not the steer's.
+  assert.equal(at(detail({ items: [steerItem("pending")] }), ended + 60_000).state, "pending");
+  // Stop dropped the unread steer.
+  assert.equal(at(detail({ items: [steerItem("cancelled")] }), ended + 60_000).state, "cancelled");
+
+  const delivered = at(detail(), ended + 15_000);
+  assert.deepEqual([delivered.state, delivered.assistantMessageId, delivered.outputText, delivered.deliveredAs], ["succeeded", "a1", "done x and y", "steer"]);
+  assert.equal(Object.hasOwn(delivered, "freshProviderContext"), false);
+
+  // T3's follow-up after a steer the provider never took: the message's own run wins.
+  const followUp = { id: "run:follow-up", ordinal: 2, status: "completed", userMessageId: "m", completedAt };
+  const ownReply = { id: "a2", role: "assistant", text: "did y", runId: "run:follow-up", streaming: false };
+  const joined = at(detail({ extraRuns: [followUp], messages: [{ ...steeredRow, runId: "run:follow-up" }, reply, ownReply] }), ended + 1_000);
+  assert.deepEqual([joined.state, joined.turnId, joined.assistantMessageId, Object.hasOwn(joined, "deliveredAs")], ["succeeded", "run:follow-up", "a2", false]);
+
   // An own-run message keeps the exact historical shape (no deliveredAs).
   const own = nativeTurnResult(v2Detail({ runs: [hostRun("completed")], messages: [{ id: "a1", role: "assistant", text: "x", runId: HOST_RUN }] }), { ...tuple, messageId: "host-msg" });
   assert.equal(Object.hasOwn(own, "deliveredAs"), false);
 });
 
-test("pairer turn-result passes deliveredAs through for a steered message", async () => {
+test("pairer turn-result: a steer whose host run ended waits out T3's follow-up race", async () => {
   const ws = fs.realpathSync(tempDir("t3-steer-ws-"));
-  const detail = v2Detail({ runs: [hostRun()], messages: [{ id: "m", role: "user", text: "x", runId: HOST_RUN }] });
-  detail.projection.thread.workspaceRoot = ws;
+  const completedAt = "2026-12-03T10:00:00.000Z";
+  let clock = Date.parse(completedAt);
+  let detail = v2Detail({ runs: [hostRun()], messages: [{ id: "m", role: "user", text: "x", runId: HOST_RUN }] });
   const client = {
     turnResultSource: "native-v2",
     protocol: async () => 2,
@@ -161,10 +204,33 @@ test("pairer turn-result passes deliveredAs through for a steered message", asyn
       : detail,
     snapshot: async () => ({ projects: [{ id: PROJECT_ID, workspaceRoot: ws }], threads: [{ id: THREAD_ID, projectId: PROJECT_ID }] }),
   };
-  const adapter = new LoopbackRuntimeAdapter({ client, allowedWorkspaces: [ws] });
-  const result = await adapter.turnResult({ threadId: THREAD_ID, messageId: "m", turnCommandId: "cmd" });
-  assert.equal(result.deliveredAs, "steer");
-  assert.equal(result.turnId, HOST_RUN);
+  const withRoot = (value) => { value.projection.thread.workspaceRoot = ws; return value; };
+  detail = withRoot(detail);
+  const adapter = new LoopbackRuntimeAdapter({ client, allowedWorkspaces: [ws], now: () => clock });
+  const read = () => adapter.turnResult({ threadId: THREAD_ID, messageId: "m", turnCommandId: "cmd" });
+
+  const running = await read();
+  assert.deepEqual([running.state, running.turnId, running.deliveredAs], ["pending", HOST_RUN, "steer"]);
+
+  // The host run completes before the provider took the steer.
+  detail = withRoot(v2Detail({ runs: [{ ...hostRun("completed"), completedAt }], messages: [
+    { id: "m", role: "user", text: "x", runId: HOST_RUN },
+    { id: "a1", role: "assistant", text: "host reply that never saw the steer", runId: HOST_RUN, streaming: false },
+  ] }));
+  clock += 2_000;
+  const settling = await read();
+  assert.equal(settling.state, "pending", "never the host's reply while a follow-up may still come");
+  assert.equal(settling.outputText, null);
+
+  // T3's EffectWorker re-sends the message as its own turn; that turn is the answer.
+  detail = withRoot(v2Detail({ runs: [{ ...hostRun("completed"), completedAt }, { id: "run:follow-up", ordinal: 2, status: "completed", userMessageId: "m" }], messages: [
+    { id: "m", role: "user", text: "x", runId: "run:follow-up" },
+    { id: "a1", role: "assistant", text: "host reply that never saw the steer", runId: HOST_RUN, streaming: false },
+    { id: "a2", role: "assistant", text: "the steer's own reply", runId: "run:follow-up", streaming: false },
+  ] }));
+  clock += 60_000;
+  const answered = await read();
+  assert.deepEqual([answered.state, answered.turnId, answered.outputText, Object.hasOwn(answered, "deliveredAs")], ["succeeded", "run:follow-up", "the steer's own reply", false]);
 });
 
 // ── continueThread with deliveryIntent ─────────────────────────────────────
@@ -206,17 +272,37 @@ test("continue with steer dispatches the intent and acks where T3 placed it", as
   assert.equal(autoResult.delivery.requested, "auto");
 });
 
+test("a failed ack read never fails a continue T3 already took", async () => {
+  for (const request of [async () => { throw new Error("socket hang up"); }, async () => v2Detail({ runs: [{ id: "r1", status: "running", userMessageId: "m" }, { id: "r2", status: "queued", userMessageId: "m" }] })]) {
+    const { client, state } = continueClient();
+    client.request = request;
+    const result = await continueThread(client, input({ deliveryIntent: "steer" }));
+    assert.equal(state.dispatched.length, 1);
+    assert.deepEqual(result.delivery, { requested: "steer", accepted: true, deliveredAs: "pending", turnId: null, activeRunId: null });
+  }
+});
+
 test("steer and queue refuse with fixed codes before anything runs twice", async () => {
   const v1 = continueClient({ protocol: 1 });
   await assert.rejects(continueThread(v1.client, input({ deliveryIntent: "steer" })), (error) => error.code === "steer_unsupported" && refusalOf(error).code === "talk.delivery_intent_unsupported");
   await assert.rejects(continueThread(v1.client, input({ deliveryIntent: "queue" })), (error) => error.code === "queue_unsupported");
   assert.equal(v1.state.dispatched.length, 0);
 
-  const raced = continueClient({ rejectWith: new T3RpcRejectedError("orchestration.dispatchCommand", `Target run ${HOST_RUN} is completed and cannot be steered.`) });
-  await assert.rejects(continueThread(raced.client, input({ deliveryIntent: "steer" })), (error) => error.code === "turn_already_finished" && refusalOf(error).code === "talk.turn_already_finished");
+  const steerRefusal = async (cause) => {
+    const fake = continueClient({ rejectWith: new T3RpcRejectedError("orchestration.dispatchCommand", cause) });
+    return continueThread(fake.client, input({ deliveryIntent: "steer" })).then(() => assert.fail("steer must be refused"), (error) => [error.code, refusalOf(error).code]);
+  };
+  // T3's own dispatchSteerIntoRun causes: only a terminal run has finished.
+  assert.deepEqual(await steerRefusal(`Target run ${HOST_RUN} is interrupted and cannot be steered.`), ["turn_already_finished", "talk.turn_already_finished"]);
+  for (const cause of [
+    `Target run ${HOST_RUN} is starting and cannot be steered.`,
+    `Target run ${HOST_RUN} is waiting and cannot be steered.`,
+    `Target run ${HOST_RUN} is stopping and cannot be steered.`,
+    `No running provider turn found for active run ${HOST_RUN}.`,
+    "Provider session session-1 is not active.",
+  ]) assert.deepEqual(await steerRefusal(cause), ["steer_not_ready", "talk.steer_not_ready"], cause);
 
-  const refused = continueClient({ rejectWith: new T3RpcRejectedError("orchestration.dispatchCommand", "Commands must run as a separate turn. Queue it or wait for the active turn to finish.") });
-  await assert.rejects(continueThread(refused.client, input({ deliveryIntent: "steer" })), (error) => error.code === "steer_unsupported" && refusalOf(error).code === "talk.steer_unsupported");
+  assert.deepEqual(await steerRefusal("Commands must run as a separate turn. Queue it or wait for the active turn to finish."), ["steer_unsupported", "talk.steer_unsupported"]);
 
   // An ambiguous transport failure is not a definitive refusal: it is never relabelled.
   const ambiguous = continueClient({ rejectWith: new Error("socket hang up") });
@@ -239,8 +325,9 @@ test("interrupt waitMs is optional, validated and capped", () => {
   assert.throws(() => requireInterruptParams({ ...STOP, other: 1 }), /exactly/);
 });
 
-function interruptAdapter({ cancels = true, startState = "pending" } = {}) {
-  const turn = { threadId: "thread-1", messageId: "message-a", turnCommandId: "command-a", turnId: "turn-a", state: startState };
+function interruptAdapter({ cancels = true, startState = "pending", steered = false } = {}) {
+  const turn = { threadId: "thread-1", messageId: "message-a", turnCommandId: "command-a", turnId: "turn-a", state: startState, ...(steered ? { deliveredAs: "steer" } : {}) };
+  const dispatched = [];
   let session = startState === "pending" ? { status: "running", activeTurnId: "turn-a" } : { status: "ready", activeTurnId: null };
   const client = {
     request: async (url, options) => {
@@ -248,12 +335,15 @@ function interruptAdapter({ cancels = true, startState = "pending" } = {}) {
       return { ...turn, assistantMessageId: turn.state === "succeeded" ? "a" : null, instanceId: "codex", model: "m", effort: "high", outputText: turn.state === "succeeded" ? "x" : null };
     },
     thread: async (threadId) => ({ thread: { id: threadId, worktreePath: "/synthetic/bot-workspace", session } }),
-    dispatch: async () => {
+    dispatch: async (command) => {
+      dispatched.push(command);
       if (cancels) setTimeout(() => { turn.state = "cancelled"; session = { status: "ready", activeTurnId: null }; }, 10);
       return { accepted: true };
     },
   };
-  return new LoopbackRuntimeAdapter({ client, allowedWorkspaces: ["/synthetic/bot-workspace"], interruptOptions: { startWaitMs: 60, terminalWaitMs: 200, totalBudgetMs: 2_000, intervalMs: 5 } });
+  const adapter = new LoopbackRuntimeAdapter({ client, allowedWorkspaces: ["/synthetic/bot-workspace"], interruptOptions: { startWaitMs: 60, terminalWaitMs: 200, totalBudgetMs: 2_000, intervalMs: 5 } });
+  adapter.dispatched = dispatched;
+  return adapter;
 }
 
 test("interrupt with waitMs reports whether a replacement turn is safe", async () => {
@@ -274,4 +364,31 @@ test("interrupt with waitMs reports whether a replacement turn is safe", async (
   // A turn-interrupt-v1 caller without waitMs gets the exact historical envelope.
   const legacy = await interruptAdapter().interrupt(STOP);
   assert.deepEqual(Object.keys(legacy).sort(), ["contract", "messageId", "outcome", "requestId", "status", "threadId", "turnCommandId"]);
+});
+
+test("a Stop for a steered message never stops the run it joined", async () => {
+  // The legacy patched turn-result route does not pass deliveredAs; the native one does.
+  const adapter = interruptAdapter({ steered: true });
+  adapter.turnResult = async (tuple) => ({ ...tuple, turnId: "turn-a", state: "pending", deliveredAs: "steer" });
+  const result = await adapter.interrupt({ ...STOP, waitMs: 1_000 });
+  assert.equal(result.status, "target_mismatch");
+  assert.equal(result.cancellation, null);
+  assert.deepEqual(adapter.dispatched, []);
+});
+
+test("an interrupt replay answers in the shape the retry asked for", async () => {
+  const adapter = interruptAdapter();
+  const first = await adapter.interrupt(STOP);
+  assert.equal(Object.hasOwn(first, "cancellation"), false);
+  const withWait = await adapter.interrupt({ ...STOP, waitMs: 500 });
+  assert.equal(withWait.status, "cancelled");
+  assert.equal(withWait.cancellation, "confirmed_cancelled");
+  assert.equal(Object.hasOwn(await adapter.interrupt(STOP), "cancellation"), false);
+  assert.equal(adapter.dispatched.length, 1, "a replay never sends a second Stop");
+
+  // An in-flight request replays in the caller's shape too.
+  const slow = interruptAdapter();
+  const [plain, waited] = await Promise.all([slow.interrupt({ ...STOP, requestId: "stop-2" }), slow.interrupt({ ...STOP, requestId: "stop-2", waitMs: 500 })]);
+  assert.equal(Object.hasOwn(plain, "cancellation"), false);
+  assert.equal(waited.cancellation, "confirmed_cancelled");
 });

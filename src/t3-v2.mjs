@@ -546,11 +546,33 @@ export function nativeDeliveryAck(detail, { threadId, messageId }) {
   const runs = validatedRuns(projection);
   const { run, steered } = runForMessage(runs, Array.isArray(projection.messages) ? projection.messages : [], messageId);
   const active = runs.filter((candidate) => ACTIVE_RUN.has(candidate.status) && candidate.status !== "queued").at(-1);
-  const activeRunId = typeof active?.id === "string" ? active.id : null;
+  // Same id rule turn-result enforces: an id a caller cannot query is no id.
+  const safeId = (id) => typeof id === "string" && SAFE_RESULT_ID.test(id) ? id : null;
+  const activeRunId = safeId(active?.id);
   if (!run) return { accepted: true, deliveredAs: "pending", turnId: null, activeRunId };
-  const turnId = typeof run.id === "string" ? run.id : null;
+  const turnId = safeId(run.id);
   if (steered) return { accepted: true, deliveredAs: "steer", turnId, activeRunId: turnId };
   return { accepted: true, deliveredAs: run.status === "queued" ? "queue" : "turn", turnId, activeRunId };
+}
+
+// How long a settled host run must stay without a follow-up run of the steered
+// message before its result counts as the steer's. T3 re-sends a steer the
+// provider never took (turn already completed, or steer declined) as the same
+// messageId in a run of its own, right after the host run settles.
+export const STEER_SETTLE_MS = 15_000;
+
+/**
+ * Whether a message steered into `run` is proven part of its answer:
+ * "cancelled" (Stop dropped the unread steer), "unproven" (the provider has not
+ * read it, or a follow-up run may still appear), or "delivered".
+ */
+function steerDelivery(projection, run, messageId, now) {
+  const item = (Array.isArray(projection.turnItems) ? projection.turnItems : [])
+    .filter((entry) => isRecord(entry) && entry.type === "user_message" && entry.messageId === messageId && entry.runId === run.id).at(-1);
+  if (item?.status === "cancelled") return "cancelled";
+  if (item !== undefined && item.status !== "completed") return "unproven";
+  const ended = Date.parse(run.completedAt ?? run.updatedAt ?? "");
+  return Number.isFinite(ended) && now - ended >= STEER_SETTLE_MS ? "delivered" : "unproven";
 }
 
 /**
@@ -561,7 +583,7 @@ export function nativeDeliveryAck(detail, { threadId, messageId }) {
  * does not keep the command id on the run, so turnCommandId is echoed from the
  * caller's persisted receipt, never inferred.
  */
-export function nativeTurnResult(detail, { threadId, messageId, turnCommandId }) {
+export function nativeTurnResult(detail, { threadId, messageId, turnCommandId }, { now = Date.now() } = {}) {
   const projection = detail?.projection;
   if (!isRecord(projection?.thread) || projection.thread.id !== threadId) throw new T3V2UnsupportedError(`T3 V2 thread ${threadId} projection identity mismatch`);
   const runs = validatedRuns(projection);
@@ -587,6 +609,11 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId })
   // The host run's fresh context is never proof for a message steered into it.
   const fresh = run.freshContext === true && !steered ? { freshProviderContext: true, nativeContextGeneration: turnCommandId } : {};
   let state = RUN_RESULT_STATE[run.status] ?? "pending";
+  // A host run's outcome is the steer's only once the steer is proven delivered.
+  if (steered && state !== "pending") {
+    const delivery = steerDelivery(projection, run, messageId, now);
+    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending" };
+  }
   const assistant = messages.filter((message) => message?.role === "assistant" && message.runId === run.id && message.streaming !== true && typeof message.text === "string").at(-1);
   if (state === "succeeded" && !assistant) {
     return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh };

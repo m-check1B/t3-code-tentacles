@@ -8,6 +8,7 @@ import { BOT_CONNECTOR_REFUSALS } from "./bot-connector-refusals.mjs";
 // Slice 2 continue refusals (bridge.mjs continueThread): T3 applied nothing.
 export const STEER_UNSUPPORTED = "T3 could not steer this message into the active turn; nothing was sent";
 export const TURN_ALREADY_FINISHED = "The active turn ended before this message could steer it; nothing was sent";
+export const STEER_NOT_READY = "The active turn cannot take a steer right now; nothing was sent";
 export const DELIVERY_INTENT_UNSUPPORTED = "This T3 cannot take a steer or queue delivery intent; nothing was sent";
 
 export const REFUSALS = Object.freeze({
@@ -27,6 +28,7 @@ export const REFUSALS = Object.freeze({
   "talk.still_answering": "This Talk is still answering; send again once it finishes.",
   "talk.steer_unsupported": "This Talk could not take the message into its running turn; send it as a queued message.",
   "talk.turn_already_finished": "This Talk's turn ended before the message could join it; send it as a new message.",
+  "talk.steer_not_ready": "This Talk's turn can't take the message yet; send it as a queued message.",
   "talk.delivery_intent_unsupported": "Update T3 Code on this computer to steer or queue messages; send it as a normal message for now.",
   "talk.workspace_custody": "This computer refused the Talk's folder; check the Tentacles log on this computer.",
   "talk.workspace_outside_bot_root": "This computer allows paired turns only inside a Bot workspace; start a new Talk or add this folder to this computer's allowlist.",
@@ -88,6 +90,7 @@ const BY_TEXT = new Map([
   ["Antigravity session warm-up cancelled", "try_again"],
   [STEER_UNSUPPORTED, "talk.steer_unsupported"],
   [TURN_ALREADY_FINISHED, "talk.turn_already_finished"],
+  [STEER_NOT_READY, "talk.steer_not_ready"],
   [DELIVERY_INTENT_UNSUPPORTED, "talk.delivery_intent_unsupported"],
 ]);
 

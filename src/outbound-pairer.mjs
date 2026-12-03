@@ -870,11 +870,23 @@ export class LoopbackRuntimeAdapter {
     return written;
   }
 
-  // Read-only: replays the ids an idempotent originate allocated, never creates anything.
+  // Read-only: replays the ids an idempotent originate allocated, never creates
+  // anything. Like every other RPC it answers only for this computer's allowed
+  // workspaces; an entry elsewhere (a local CLI originate) is reported as not
+  // found. An optional `workspace` must also match the entry's own.
   originateLookup(params) {
     const input = requireRecord(params, "originate-lookup params");
-    if (Object.keys(input).length !== 1 || !Object.hasOwn(input, "idempotencyKey")) throw new Error("originate-lookup requires exactly idempotencyKey");
-    return this.originateLookupImpl({ idempotencyKey: input.idempotencyKey });
+    const keys = Object.keys(input);
+    if (!Object.hasOwn(input, "idempotencyKey") || keys.some((key) => key !== "idempotencyKey" && key !== "workspace")) {
+      throw new Error("originate-lookup requires idempotencyKey (optional workspace)");
+    }
+    if (Object.hasOwn(input, "workspace") && (typeof input.workspace !== "string" || input.workspace === "")) throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    const { workspace, ...found } = this.originateLookupImpl({ idempotencyKey: input.idempotencyKey });
+    if (!found.found) return found;
+    if (!this.isWorkspaceAllowed(workspace) || (Object.hasOwn(input, "workspace") && input.workspace !== workspace)) {
+      return { found: false, idempotencyKey: found.idempotencyKey };
+    }
+    return found;
   }
 
   continue(params) {
@@ -918,7 +930,12 @@ export class LoopbackRuntimeAdapter {
             }
             return written;
           }
-          if (moveFreshToWarmup || this.isAntigravityCold(input.threadId, scoped.thread, { restarted })) {
+          // A thread with an active turn has a live session, so it is not cold; a
+          // warm-up sent now would join or queue behind that turn and could time
+          // out under the thread lock. A fresh-context warm-up still runs: T3
+          // always queues a fresh turn as a run of its own.
+          const busy = ["starting", "running"].includes(scoped.thread?.session?.status);
+          if (moveFreshToWarmup || (!busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted }))) {
             this.warmAntigravityThreads.delete(input.threadId);
             const warmupParams = {
               threadId: input.threadId,
@@ -1240,7 +1257,7 @@ export class LoopbackRuntimeAdapter {
     const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
     const legacyBody = { threadId: input.threadId, messageId: input.messageId, turnCommandId: input.turnCommandId };
     const result = rawDetail !== null
-      ? nativeTurnResult(rawDetail, input)
+      ? nativeTurnResult(rawDetail, input, { now: this.now() })
       : (typeof this.client.turnResult === "function"
         ? await this.client.turnResult(legacyBody)
         : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: legacyBody }));
