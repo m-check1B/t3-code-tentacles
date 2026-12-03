@@ -263,6 +263,46 @@ when exact turn results are supported; otherwise null. Sphere must accept the
 extended bind before this host is released, because an older Sphere rejects
 unknown RPC methods.
 
+## Slice 2: first-turn reconnect, steer and Interrupt & Send
+
+**`originate-lookup`** (opt-in: `tentacles pair --enable-originate-lookup`,
+because Sphere rejects a bind that names a method it does not know). It takes
+exactly `{idempotencyKey}` and reads the local originate ledger only: no lock,
+no write, no T3 call. It answers
+`{found:true,idempotencyKey,threadId,projectId,messageId,turnCommandId,createdAt,variant}`
+or `{found:false,idempotencyKey}`. `variant` is `exact`, or
+`antigravity-warmup` when an Antigravity originate with Jack tools recorded only
+its warm-up thread; then `messageId`/`turnCommandId` are the real turn's ids
+(derived from the key) and `warmupMessageId`/`warmupTurnCommandId` name the
+warm-up. `found` proves the ids were allocated, not that T3 accepted the turn:
+ask `turn-result`, or replay `originate` with the same key. `createdAt` is null
+for entries written before this release. Locally:
+`tentacles originate-lookup --idempotency-key KEY [--state-file PATH]`.
+
+**`continue` `deliveryIntent`**: optional `auto | steer | queue`. Without it the
+request and the result are unchanged. `steer` and `queue` need T3 V2; on
+protocol 1 the turn is refused before T3 (`steer_unsupported` /
+`queue_unsupported`). A steer T3 definitively refuses is never applied and ends
+as `turn_already_finished` (the run stopped between resolve and steer) or
+`steer_unsupported`; with `refusalCodes: "v1"` these are
+`talk.turn_already_finished`, `talk.steer_unsupported` and
+`talk.delivery_intent_unsupported`, so Jack can safely send the message again as
+a queued turn. T3 itself may still place a steer as a queued run (provider
+cannot steer) or a new turn (thread idle), so a request that names an intent
+gets `delivery: {requested, accepted, deliveredAs, turnId, activeRunId}`:
+`turn` and `queue` have their own run (`turnId`), `steer` joined the active run
+(`turnId` = `activeRunId`, track that run, not a new one), `pending` is accepted
+but not placed yet. `turn-result` for a steered message reports the host run
+(same `turnId` and `assistantMessageId`) and adds `deliveredAs: "steer"`.
+
+**`interrupt` `waitMs`**: optional, capped at 5000. It bounds the wait for the
+cancellation after the Stop is dispatched and adds `cancellation` to the
+envelope: `confirmed_cancelled` (status `cancelled`), `already_idle` (status
+`already_terminal`: the target turn is not running), or
+`interrupt_requested_unconfirmed` (Stop sent, not confirmed in time). Any other
+result has `cancellation: null`. Only `confirmed_cancelled` and `already_idle`
+make an Interrupt & Send replacement turn safe.
+
 ## Full live model catalog
 
 The existing read-only `doctor-status` RPC with empty params reads full doctor

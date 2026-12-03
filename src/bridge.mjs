@@ -54,7 +54,9 @@ import { pluginInventoryBlock } from "./plugin-inventory.mjs";
 import { LAB_NAMES, labName } from "./lab-names.mjs";
 import { inspectInstanceWebTools } from "./web-tools.mjs";
 import { codexHomeFromSettings, codexServerNames, readSmallRegularFile } from "./bot-connectors.mjs";
-import { ANTIGRAVITY_INSTANCE_ID, antigravityAction, antigravityModelAlias, applyAntigravityState } from "./antigravity.mjs";
+import { ANTIGRAVITY_INSTANCE_ID, antigravityAction, antigravityModelAlias, antigravityRealTurnIds, antigravityWarmupKey, applyAntigravityState } from "./antigravity.mjs";
+import { nativeDeliveryAck, T3RpcRejectedError, V2_PROTOCOL } from "./t3-v2.mjs";
+import { DELIVERY_INTENT_UNSUPPORTED, STEER_UNSUPPORTED, TURN_ALREADY_FINISHED } from "./refusal-codes.mjs";
 import { enforceManagedPolicy, isDriverAllowed, managedPolicyReport, policySummary } from "./managed-policy.mjs";
 
 const HERMES_MENTION = /(^|\s)@hermes\b/i;
@@ -597,6 +599,7 @@ export function validateBridgeState(state) {
     if (!isPlainObject(origin)) throw new Error(`Invalid bridge state: originations.${key}`);
     requireFreshFlags(origin);
     for (const field of ["workspace", "title", "messageDigest", "projectId", "projectCommandId", "threadId", "threadCommandId", "turnCommandId", "messageId"]) identifier(origin[field], `originations.${key}.${field}`);
+    if (origin.createdAt !== undefined) stringValue(origin.createdAt, `originations.${key}.createdAt`, { max: 64 });
   }
   return state;
 }
@@ -782,6 +785,22 @@ async function restartIdleSession(client, threadId, turnCommandId) {
   await waitForRestartableSession(client, threadId, { timeoutMs: 5_000 });
 }
 
+// Slice 2: how a continue joins a busy thread. "auto" lets T3 decide (the
+// historical behaviour); "steer" asks T3 to steer the active run; "queue" runs
+// after it. Each refusal has one fixed text and code, and nothing was applied.
+const DELIVERY_INTENTS = Object.freeze(["auto", "steer", "queue"]);
+// T3 V2's fixed dispatchSteerIntoRun causes for a run that stopped between resolve and steer.
+const STEER_RACE = /cannot be steered|No running provider turn found|no active provider session for steering|Provider session \S+ is not active/;
+
+function deliveryRefusal(message, code) {
+  return Object.assign(new Error(message), { code });
+}
+
+function requireDeliveryIntent(value) {
+  if (value !== undefined && !DELIVERY_INTENTS.includes(value)) throw new Error("deliveryIntent must be auto, steer or queue");
+  return value;
+}
+
 export async function continueThread(client, {
   threadId,
   message,
@@ -791,9 +810,16 @@ export async function continueThread(client, {
   budget,
   runtimeMode,
   freshProviderContext,
+  deliveryIntent,
   turnCommandId = randomUUID(),
   messageId = randomUUID(),
 }, { prepareTalkWorkspace, prefetchedThread, prefetchedWorkspace } = {}) {
+  requireDeliveryIntent(deliveryIntent);
+  // steer/queue exist only on T3 V2; protocol 1 would silently run it as a new turn.
+  const nativeV2 = deliveryIntent !== undefined && typeof client.protocol === "function" && await client.protocol() === V2_PROTOCOL;
+  if ((deliveryIntent === "steer" || deliveryIntent === "queue") && !nativeV2) {
+    throw deliveryRefusal(DELIVERY_INTENT_UNSUPPORTED, deliveryIntent === "steer" ? "steer_unsupported" : "queue_unsupported");
+  }
   // Partial selection input is refused before any read or dispatch.
   const retained = !requireContinueSelection({ instanceId, model, options, budget });
   let modelSelection = retained ? undefined : await liveModelSelection(client, resolveModelSelection({ instanceId, model, options, budget }));
@@ -840,20 +866,37 @@ export async function continueThread(client, {
         }
       }
     }
-    await client.dispatch({
-      type: "thread.turn.start",
-      commandId: turnCommandId,
-      threadId,
-      message: userMessage(message, messageId),
-      ...(modelSelection !== undefined ? { modelSelection } : {}),
-      ...(freshProviderContext === true ? { freshProviderContext: true } : {}),
-      runtimeMode,
-      interactionMode: "default",
-      createdAt: now(),
-    });
+    try {
+      await client.dispatch({
+        type: "thread.turn.start",
+        commandId: turnCommandId,
+        threadId,
+        message: userMessage(message, messageId),
+        ...(modelSelection !== undefined ? { modelSelection } : {}),
+        ...(freshProviderContext === true ? { freshProviderContext: true } : {}),
+        ...(deliveryIntent !== undefined && deliveryIntent !== "auto" ? { deliveryIntent } : {}),
+        runtimeMode,
+        interactionMode: "default",
+        createdAt: now(),
+      });
+    } catch (error) {
+      // A definitive T3 refusal was never applied, so the caller may queue it instead.
+      if (deliveryIntent === "steer" && error instanceof T3RpcRejectedError) {
+        throw STEER_RACE.test(error.message)
+          ? deliveryRefusal(TURN_ALREADY_FINISHED, "turn_already_finished")
+          : deliveryRefusal(STEER_UNSUPPORTED, "steer_unsupported");
+      }
+      throw error;
+    }
     await waitForMessage(client, threadId, messageId);
   }
-  return { threadId, projectId: detail.thread.projectId, messageId, turnCommandId };
+  const result = { threadId, projectId: detail.thread.projectId, messageId, turnCommandId };
+  // Callers that name an intent get an ack: was it a new turn, queued, or steered into a run.
+  if (deliveryIntent === undefined) return result;
+  const delivery = nativeV2
+    ? nativeDeliveryAck(await client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`), { threadId, messageId })
+    : { accepted: true, deliveredAs: "pending", turnId: null, activeRunId: null };
+  return { ...result, delivery: { requested: deliveryIntent, ...delivery } };
 }
 
 function digest(message) { return createHash("sha256").update(message).digest("hex"); }
@@ -882,7 +925,7 @@ export async function originate(client, { workspace, title, message, instanceId,
     const { project, created } = await ensureProject(client, { workspace, title: resolveProjectTitle(workspace, title), instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options });
     return { ...(await startThread(client, { projectId: project.id, title, message, instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, runtimeMode, freshProviderContext, fixedTitle })), projectCreated: created };
   }
-  if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(idempotencyKey)) throw new Error("originate idempotencyKey must be 1-256 safe characters");
+  requireIdempotencyKey(idempotencyKey);
   // The ledger lock is held across the T3 round trips, so two Bots originating
   // at once queue here instead of the second one being refused outright.
   let release = acquireStateLock(stateFile);
@@ -896,7 +939,7 @@ export async function originate(client, { workspace, title, message, instanceId,
     if (intent && (Boolean(intent.freshProviderContext) !== (freshProviderContext === true) || Boolean(intent.fixedTitle) !== (fixedTitle === true) || intent.workspace !== workspace || intent.title !== title || intent.messageDigest !== digest(message) || (intent.modelSelectionDigest && intent.modelSelectionDigest !== digest(JSON.stringify(modelSelection))))) throw new Error("originate idempotencyKey was already used with different input");
     if (!intent) {
       pruneOriginationLedger(state, stateFile);
-      intent = { workspace, title, ...(freshProviderContext === true ? { freshProviderContext: true } : {}), ...(fixedTitle === true ? { fixedTitle: true } : {}), messageDigest: digest(message), modelSelectionDigest: digest(JSON.stringify(modelSelection)), projectId: randomUUID(), projectCommandId: randomUUID(), threadId: randomUUID(), threadCommandId: randomUUID(), turnCommandId: randomUUID(), messageId: randomUUID() };
+      intent = { workspace, title, ...(freshProviderContext === true ? { freshProviderContext: true } : {}), ...(fixedTitle === true ? { fixedTitle: true } : {}), messageDigest: digest(message), modelSelectionDigest: digest(JSON.stringify(modelSelection)), projectId: randomUUID(), projectCommandId: randomUUID(), threadId: randomUUID(), threadCommandId: randomUUID(), turnCommandId: randomUUID(), messageId: randomUUID(), createdAt: now() };
       state.originations[idempotencyKey] = intent;
       writeBridgeState(state, stateFile);
     }
@@ -906,6 +949,31 @@ export async function originate(client, { workspace, title, message, instanceId,
   } finally {
     release();
   }
+}
+
+function requireIdempotencyKey(key) {
+  if (typeof key !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(key)) throw new Error("originate idempotencyKey must be 1-256 safe characters");
+}
+
+/**
+ * Slice 2 (first-turn reconnect): the ids `originate` allocated for an
+ * idempotency key, read from the durable ledger. Read-only: it never takes the
+ * ledger lock, writes state or touches T3. `found` proves allocation, not that
+ * T3 accepted the turn; a caller that needs that asks turn-result, or replays
+ * originate with the same key (idempotent). An Antigravity originate with Jack
+ * tools records only its warm-up thread; the real turn's ids derive from the key.
+ */
+export function originateLookup({ idempotencyKey, stateFile = DEFAULT_BRIDGE_STATE_FILE } = {}) {
+  requireIdempotencyKey(idempotencyKey);
+  const { originations } = loadBridgeState(stateFile).state;
+  const ids = (intent) => ({ found: true, idempotencyKey, threadId: intent.threadId, projectId: intent.projectId, messageId: intent.messageId, turnCommandId: intent.turnCommandId, createdAt: intent.createdAt ?? null });
+  if (Object.hasOwn(originations, idempotencyKey)) return { ...ids(originations[idempotencyKey]), variant: "exact" };
+  const warmupKey = antigravityWarmupKey(idempotencyKey);
+  if (Object.hasOwn(originations, warmupKey)) {
+    const warmup = originations[warmupKey];
+    return { ...ids(warmup), ...antigravityRealTurnIds(idempotencyKey), variant: "antigravity-warmup", warmupMessageId: warmup.messageId, warmupTurnCommandId: warmup.turnCommandId };
+  }
+  return { found: false, idempotencyKey };
 }
 
 export function stripMention(text) { return text.replace(HERMES_MENTION, "$1").replace(/[ \t]{2,}/g, " ").trim(); }

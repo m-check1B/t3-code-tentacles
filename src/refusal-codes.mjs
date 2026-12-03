@@ -5,6 +5,11 @@
 // throw sites carry their code themselves (bot-connectors belongs to KRA-10869).
 import { BOT_CONNECTOR_REFUSALS } from "./bot-connector-refusals.mjs";
 
+// Slice 2 continue refusals (bridge.mjs continueThread): T3 applied nothing.
+export const STEER_UNSUPPORTED = "T3 could not steer this message into the active turn; nothing was sent";
+export const TURN_ALREADY_FINISHED = "The active turn ended before this message could steer it; nothing was sent";
+export const DELIVERY_INTENT_UNSUPPORTED = "This T3 cannot take a steer or queue delivery intent; nothing was sent";
+
 export const REFUSALS = Object.freeze({
   "bot_connectors.pair_again": "Pair this computer again from the Agent Jack you use, on its latest release (Settings > Local labs > pair this computer).",
   "bot_connectors.lab_not_covered": "This Local lab can't use Agent Jack's tools yet; run this Bot on Local Claude Code, Local Codex, Local Antigravity or Server.",
@@ -20,6 +25,9 @@ export const REFUSALS = Object.freeze({
   "bot_connectors.clock": "Check that this computer's clock is right, then send again.",
   "bot_connectors.admission": "Agent Jack and this computer disagree about the Bot's tools; update both, then send again.",
   "talk.still_answering": "This Talk is still answering; send again once it finishes.",
+  "talk.steer_unsupported": "This Talk could not take the message into its running turn; send it as a queued message.",
+  "talk.turn_already_finished": "This Talk's turn ended before the message could join it; send it as a new message.",
+  "talk.delivery_intent_unsupported": "Update T3 Code on this computer to steer or queue messages; send it as a normal message for now.",
   "talk.workspace_custody": "This computer refused the Talk's folder; check the Tentacles log on this computer.",
   "talk.workspace_outside_bot_root": "This computer allows paired turns only inside a Bot workspace; start a new Talk or add this folder to this computer's allowlist.",
   "model.thinking_level_twice": "This Antigravity model already sets a thinking level; drop the old -low/-medium/-high from the model or the thinking-level option.",
@@ -78,6 +86,9 @@ const BY_TEXT = new Map([
   ["Bridge state is busy; retry originate after the active watcher operation completes", "try_again"],
   ["Antigravity session warm-up timed out", "try_again"],
   ["Antigravity session warm-up cancelled", "try_again"],
+  [STEER_UNSUPPORTED, "talk.steer_unsupported"],
+  [TURN_ALREADY_FINISHED, "talk.turn_already_finished"],
+  [DELIVERY_INTENT_UNSUPPORTED, "talk.delivery_intent_unsupported"],
 ]);
 
 // Texts that carry a value: matched by shape, and the value is never logged.

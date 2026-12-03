@@ -11,9 +11,13 @@ import { T3HttpError } from "./t3-client.mjs";
 
 export const TURN_INTERRUPT_CONTRACT = "turn-interrupt-v1";
 export const TURN_INTERRUPT_STATUSES = Object.freeze(["cancelled", "already_terminal", "target_mismatch", "unsupported", "unavailable"]);
+// Slice 2 "Interrupt & Send": a caller that sends `waitMs` also gets `cancellation`.
+// Only confirmed_cancelled and already_idle make a replacement turn safe.
+export const MAX_CONFIRM_WAIT_MS = 5_000;
 
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const PARAM_KEYS = ["requestId", "threadId", "messageId", "turnCommandId", "reason"];
+const OPTIONAL_PARAM_KEYS = ["waitMs"];
 const TUPLE_KEYS = ["threadId", "messageId", "turnCommandId"];
 const TERMINAL_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const ACTIVE_SESSION_STATES = new Set(["starting", "running"]);
@@ -27,18 +31,23 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export function requireInterruptParams(params) {
   if (params === null || typeof params !== "object" || Array.isArray(params)) throw new Error("interrupt params must be an object");
   const keys = Object.keys(params);
-  if (keys.length !== PARAM_KEYS.length || PARAM_KEYS.some((key) => !Object.hasOwn(params, key))) {
-    throw new Error("interrupt requires exactly requestId, threadId, messageId, turnCommandId and reason");
+  if (PARAM_KEYS.some((key) => !Object.hasOwn(params, key)) || keys.some((key) => !PARAM_KEYS.includes(key) && !OPTIONAL_PARAM_KEYS.includes(key))) {
+    throw new Error("interrupt requires exactly requestId, threadId, messageId, turnCommandId and reason (optional waitMs)");
   }
   for (const key of PARAM_KEYS.slice(0, 4)) {
     if (typeof params[key] !== "string" || !SAFE_ID.test(params[key])) throw new Error(`${key} must be a safe identifier`);
   }
   if (params.reason !== "user_stop") throw new Error("interrupt reason must be user_stop");
-  return Object.fromEntries(PARAM_KEYS.map((key) => [key, params[key]]));
+  if (Object.hasOwn(params, "waitMs") && (!Number.isInteger(params.waitMs) || params.waitMs < 0)) throw new Error("interrupt waitMs must be a non-negative integer");
+  const input = Object.fromEntries(PARAM_KEYS.map((key) => [key, params[key]]));
+  return Object.hasOwn(params, "waitMs") ? { ...input, waitMs: Math.min(params.waitMs, MAX_CONFIRM_WAIT_MS) } : input;
 }
 
-export function interruptEnvelope(input, status, outcome = null) {
+export function interruptEnvelope(input, status, outcome = null, { requested = false } = {}) {
   if (!TURN_INTERRUPT_STATUSES.includes(status)) throw new Error("Unknown interrupt status");
+  const cancellation = status === "cancelled" ? "confirmed_cancelled"
+    : status === "already_terminal" ? "already_idle"
+      : requested ? "interrupt_requested_unconfirmed" : null;
   return {
     contract: TURN_INTERRUPT_CONTRACT,
     requestId: input.requestId,
@@ -49,6 +58,10 @@ export function interruptEnvelope(input, status, outcome = null) {
     // Only already_terminal carries the original outcome; completed work is
     // never relabelled as cancelled.
     outcome: status === "already_terminal" ? outcome : null,
+    // Opt-in so turn-interrupt-v1 callers keep the exact envelope. already_idle
+    // means the target turn is not running; a dispatched Stop T3 has not yet
+    // confirmed is interrupt_requested_unconfirmed (never safe to send after).
+    ...(input.waitMs !== undefined ? { cancellation } : {}),
   };
 }
 
@@ -205,11 +218,17 @@ export class TurnInterrupter {
     })));
     // Transport acceptance is not a Stop acknowledgement; wait for the exact
     // turn to reach terminal provider state.
-    result = await this.pollUntil(input, until(this.terminalWaitMs), (current) => TERMINAL_STATES.has(current.state), deadlineMs);
-    if (!result) return interruptEnvelope(input, "unavailable");
+    const unconfirmed = () => interruptEnvelope(input, "unavailable", null, { requested: true });
+    try {
+      result = await this.pollUntil(input, until(input.waitMs ?? this.terminalWaitMs), (current) => TERMINAL_STATES.has(current.state), deadlineMs);
+    } catch {
+      // The Stop was sent; whatever failed was only its confirmation.
+      return unconfirmed();
+    }
+    if (!result) return unconfirmed();
     if (result.state === "cancelled") return interruptEnvelope(input, "cancelled");
     if (TERMINAL_STATES.has(result.state)) return interruptEnvelope(input, "already_terminal", result.state);
-    return interruptEnvelope(input, "unavailable");
+    return unconfirmed();
   }
 }
 

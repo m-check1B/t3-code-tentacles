@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // KRA-6725: Google Antigravity (Gemini) is a T3-native lab. T3 owns the ACP
 // agent download and the Google sign-in. Tentacles only reads T3's provider
 // snapshot and never handles Google credentials.
@@ -8,6 +9,24 @@ export const ANTIGRAVITY_INSTANCE_ID = "antigravity";
 // Jack MCP tools so `antigravity acp` discovers `.agents/plugins/jack-tools`
 // before the real user turn runs. Filtered out of thread-events projection.
 export const ANTIGRAVITY_WARMUP_PROMPT = "Session warm-up: reply with a single word READY. Do not call any tools.";
+
+const deterministicUuid = (seed) => {
+  const hex = createHash("sha256").update(seed).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+};
+
+/** Ledger key of the warm-up thread an Antigravity originate with idempotency key `key` allocates. */
+export function antigravityWarmupKey(key) {
+  return key.length <= 249 ? `${key}:warmup` : `warmup:${createHash("sha256").update(key).digest("hex")}`;
+}
+
+/** Ids of the real user turn that follows the warm-up on the same thread (stable per key). */
+export function antigravityRealTurnIds(key) {
+  return {
+    turnCommandId: deterministicUuid(`antigravity-real-cmd:${key}`),
+    messageId: deterministicUuid(`antigravity-real-msg:${key}`),
+  };
+}
 
 // Minimum desktop setup-link contract; a version alone never proves readiness.
 export const ANTIGRAVITY_MIN_T3_VERSION = "0.0.43";

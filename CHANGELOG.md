@@ -18,7 +18,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Slice 2 substrate for Agent Jack's reconnect and steering queue: read-only `originate-lookup` (opt-in pair RPC `--enable-originate-lookup`, and `tentacles originate-lookup`) returns the ids an idempotent originate allocated, including Antigravity warm-up keys; new ledger entries record `createdAt`. `continue` takes an optional `deliveryIntent` (`auto | steer | queue`) mapped to T3 V2's own steer/queue dispatch, refuses with fixed codes (`steer_unsupported`, `turn_already_finished`, `queue_unsupported`) when nothing was applied, and acks where T3 placed the message. `interrupt` takes an optional `waitMs` (max 5000) and then reports `cancellation` (`confirmed_cancelled | already_idle | interrupt_requested_unconfirmed`).
+
 ### Fixed
+
+- `turn-result` no longer stays `pending` forever for a message T3 steered into an already running turn (possible with the default `auto` intent): it reports that run's result and `deliveredAs: "steer"`.
 
 - `LoopbackRuntimeAdapter` now caches `projectId -> workspaceRoot` lookups with a 5-minute TTL and single-flight `/shell` coalescing (while still enforcing the workspace allowlist fresh on every RPC), shares a single native-V2 `/threads/<id>` read between scope checks and `turn-result`/`thread-events`, and coalesces concurrent identical `turn-result` polls so large T3 instances no longer exceed relay read timeouts during long turns.
 - `thread-events` journals an unsafe upstream message id (longer than 128 characters or outside `[A-Za-z0-9._:-]`, seen on Antigravity) under the same `t3v2-sha256:` digest that `turn-result` reports as `assistantMessageId`, so Jack links the reply it already filed instead of importing it twice. A message already journaled under its raw id keeps it (PR #86).
