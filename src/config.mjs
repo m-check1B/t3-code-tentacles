@@ -98,14 +98,16 @@ export function resolveExecutable(name, searchPath = process.env.PATH || "", { p
 export function isCodexAppBundleExecutablePath(value) {
   if (typeof value !== "string" || !value.trim()) return false;
   const normalized = path.normalize(value.trim());
-  return /(?:^|[/\\])[^/\\]+\.app[/\\]Contents[/\\]Resources[/\\]codex$/.test(normalized);
+  return /(?:^|[/\\])[^/\\]+\.app[/\\]Contents[/\\]Resources(?:[/\\]codex-cli[/\\]bin)?[/\\]codex$/.test(normalized);
 }
 
 export function resolveCodexAppExecutable(
   configured = process.env.CODEX_APP_BIN,
   candidates = [
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex",
     "/Applications/Codex.app/Contents/Resources/codex",
+    path.join(os.homedir(), "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex"),
     path.join(os.homedir(), "Applications", "ChatGPT.app", "Contents", "Resources", "codex"),
     path.join(os.homedir(), "Applications", "Codex.app", "Contents", "Resources", "codex"),
   ],
@@ -125,10 +127,10 @@ export function resolveCodexAppExecutable(
     } catch {}
   }
   if (requested && !isCodexAppBundleExecutablePath(requested)) {
-    throw new Error("CODEX_APP_BIN/--codex-app-bin must point to <App>.app/Contents/Resources/codex");
+    throw new Error("CODEX_APP_BIN/--codex-app-bin must point to <App>.app/Contents/Resources/codex or <App>.app/Contents/Resources/codex-cli/bin/codex");
   }
   throw new Error(
-    "Codex app-bundled runtime not found; install the Codex app or pass --codex-app-bin /absolute/<App>.app/Contents/Resources/codex",
+    "Codex app-bundled runtime not found; install the Codex/ChatGPT app or pass --codex-app-bin /absolute/<App>.app/Contents/Resources/codex",
   );
 }
 

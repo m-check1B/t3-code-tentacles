@@ -1671,9 +1671,12 @@ function doctorAction(lab) {
   if (lab.code === "hermes_adapter_not_ready") return "Hermes health is ok but T3 has not marked its Hermes adapter ready; run `tentacles install-provider --instance hermes`, then rerun doctor";
   if (lab.code === "hermes_adapter_error") return "Hermes health is ok, so T3's Hermes adapter is failing; run `tentacles install-provider --instance hermes`, then rerun doctor";
   if (lab.code === "model_unavailable") return "Refresh the provider and choose a model shown by doctor";
+  if (lab.code === "provider_error" && lab.instanceId === "cursor" && lab.signedIn === false) {
+    return "Sign in with Cursor in T3 Code (Settings → Providers → Cursor) or add CURSOR_API_KEY in provider settings, then rerun doctor";
+  }
   if (lab.code === "provider_error" || lab.code === "provider_not_ready") return "Inspect the upstream runtime locally, then rerun doctor";
   if (lab.code === "runtime_misconfigured") {
-    if (lab.instanceId === DEFAULT_CODEX_APP_INSTANCE_ID) return "codex-app must use T3's codex driver with an app-bundled <App>.app/Contents/Resources/codex binary";
+    if (lab.instanceId === DEFAULT_CODEX_APP_INSTANCE_ID) return "codex-app must use T3's codex driver with an app-bundled <App>.app/Contents/Resources/codex (or codex-cli/bin/codex) binary";
     if (lab.instanceId === "codex" || lab.instanceId === "codex-noweb") return `${lab.instanceId} must use T3's codex driver with a standalone Codex CLI binary`;
     const driver = Object.hasOwn(NOWEB_LAB_DRIVERS, lab.instanceId) ? NOWEB_LAB_DRIVERS[lab.instanceId] : null;
     if (driver) return `${lab.instanceId} must be a T3 ${driver}-driver instance in both Settings and the provider registry; fix it in T3 Settings → Providers, then rerun doctor`;

@@ -95,6 +95,11 @@ test("Codex app executable resolution accepts only an executable inside an app b
   fs.writeFileSync(binary, "#!/bin/sh\n", { mode: 0o700 });
   assert.equal(isCodexAppBundleExecutablePath(binary), true);
   assert.equal(resolveCodexAppExecutable(binary), path.resolve(binary));
+  const nestedBinary = path.join(directory, "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
+  fs.mkdirSync(path.dirname(nestedBinary), { recursive: true });
+  fs.writeFileSync(nestedBinary, "#!/bin/sh\n", { mode: 0o700 });
+  assert.equal(isCodexAppBundleExecutablePath(nestedBinary), true);
+  assert.equal(resolveCodexAppExecutable(nestedBinary), path.resolve(nestedBinary));
   assert.equal(isCodexAppBundleExecutablePath(path.join(directory, "codex")), false);
   assert.throws(() => resolveCodexAppExecutable("relative/codex"), /absolute path/);
   assert.throws(() => resolveCodexAppExecutable(path.join(directory, "codex")), /must point to/);
