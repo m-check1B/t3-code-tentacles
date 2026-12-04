@@ -169,3 +169,25 @@ test("grok-noweb probe timeout keeps the native wording", async (t) => {
   assert.equal(row("grok-noweb").code, "provider_probe_timeout");
   assert.equal(row("grok-noweb").action, "T3's `grok --version` check of grok-noweb timed out; run `grok --version` in a terminal and clear whatever stalls it (update check or first-run prompt), then rerun doctor");
 });
+
+test("cursor unauthenticated SDK error gets an actionable T3 Cursor sign-in hint", async (t) => {
+  const entry = lab("cursor", { status: "error", message: "Sign in with Cursor or add CURSOR_API_KEY in provider settings." });
+  entry.provider.auth = { status: "unauthenticated", canLogout: true };
+  const { row } = await run(t, [["cursor", entry]]);
+  const cursor = row("cursor");
+  assert.equal(cursor.ready, false);
+  assert.equal(cursor.signedIn, false);
+  assert.equal(cursor.code, "provider_error");
+  assert.match(cursor.action, /Sign in with Cursor in T3 Code/);
+  assert.doesNotMatch(cursor.action, GENERIC);
+});
+
+test("codex-app accepts ChatGPT.app Contents/Resources/codex-cli/bin/codex as app-bundled", async (t) => {
+  const entry = lab("codex-app", { status: "ready", models: [{ slug: "gpt-5.6-luna", isDefault: true }] });
+  entry.instance.config = { binaryPath: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex" };
+  const { row } = await run(t, [["codex-app", entry]]);
+  const codexApp = row("codex-app");
+  assert.equal(codexApp.ready, true);
+  assert.equal(codexApp.code, null);
+  assert.equal(codexApp.runtime.configuredBinarySource, "app-bundled");
+});

@@ -9,9 +9,9 @@ export const T3_SUPPORT = Object.freeze({
   source: "https://github.com/pingdotgg/t3code",
   download: "https://github.com/pingdotgg/t3code/releases/latest",
   minimum: "0.1.8",
-  testedThrough: "0.1.11",
-  testedTag: "v0.1.11",
-  testedCommit: "59651c1761f6c63e9b6056839067066968e6a406",
+  testedThrough: "0.1.13",
+  testedTag: "v0.1.13",
+  testedCommit: "bc0f04da94f64b5e487c598761a43b4cf06b2ac9",
   orchestrationProtocol: 2,
   // shortcut: patched builds (TPLUS fork 0.0.42-tplus.*, Server labs 0.1.0-jack.*) keep the legacy patched
   // turn-result route; drop this and the legacy route once the estate runs stock T3 (STOCK-T3-ROLLOUT.md).

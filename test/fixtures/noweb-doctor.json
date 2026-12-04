@@ -9,7 +9,7 @@
     "support": {
       "status": "unknown",
       "minimum": "0.1.8",
-      "testedThrough": "0.1.11",
+      "testedThrough": "0.1.13",
       "action": null
     },
     "projects": 0,
