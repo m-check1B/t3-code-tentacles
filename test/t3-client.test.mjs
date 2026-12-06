@@ -124,6 +124,28 @@ test("HTTP response bodies are size-bounded", async () => {
   await assert.rejects(client.shell(), /exceeds 100 bytes/);
 });
 
+test("default T3Client loopback response bound accommodates >32 MiB T3 v2 projections and honors bounded env override", () => {
+  const prev = process.env.TENTACLES_T3_RESPONSE_MAX_BYTES;
+  try {
+    delete process.env.TENTACLES_T3_RESPONSE_MAX_BYTES;
+    const defaultClient = new T3Client({ token: "test-token" });
+    assert.equal(defaultClient.responseMaxBytes, 128 * 1024 * 1024);
+
+    process.env.TENTACLES_T3_RESPONSE_MAX_BYTES = String(64 * 1024 * 1024);
+    const envClient = new T3Client({ token: "test-token" });
+    assert.equal(envClient.responseMaxBytes, 64 * 1024 * 1024);
+
+    // Out-of-bounds or invalid env values fall back safely to default 128 MiB.
+    process.env.TENTACLES_T3_RESPONSE_MAX_BYTES = "999999999999";
+    assert.equal(new T3Client({ token: "test-token" }).responseMaxBytes, 128 * 1024 * 1024);
+    process.env.TENTACLES_T3_RESPONSE_MAX_BYTES = "100";
+    assert.equal(new T3Client({ token: "test-token" }).responseMaxBytes, 128 * 1024 * 1024);
+  } finally {
+    if (prev === undefined) delete process.env.TENTACLES_T3_RESPONSE_MAX_BYTES;
+    else process.env.TENTACLES_T3_RESPONSE_MAX_BYTES = prev;
+  }
+});
+
 test("WebSocket RPC failures redact server-controlled token and prompt material", async () => {
   class FailingWebSocket {
     constructor() {

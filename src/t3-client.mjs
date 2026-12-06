@@ -67,6 +67,19 @@ export async function readBoundedWebSocketData(data, maxBytes, label = "T3 webso
   return buffer.toString("utf8");
 }
 
+export const DEFAULT_RESPONSE_MAX_BYTES = 128 * 1024 * 1024;
+const MIN_RESPONSE_MAX_BYTES = 1 * 1024 * 1024;
+const MAX_RESPONSE_MAX_BYTES = 512 * 1024 * 1024;
+
+function resolveDefaultResponseMaxBytes(raw = process.env.TENTACLES_T3_RESPONSE_MAX_BYTES) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_RESPONSE_MAX_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < MIN_RESPONSE_MAX_BYTES || parsed > MAX_RESPONSE_MAX_BYTES) {
+    return DEFAULT_RESPONSE_MAX_BYTES;
+  }
+  return parsed;
+}
+
 export class T3Client {
   constructor({
     baseUrl = process.env.T3_URL || DEFAULT_T3_URL,
@@ -75,7 +88,7 @@ export class T3Client {
     fetchImpl = globalThis.fetch,
     WebSocketImpl = globalThis.WebSocket,
     requestTimeoutMs = 15_000,
-    responseMaxBytes = 32 * 1024 * 1024,
+    responseMaxBytes = resolveDefaultResponseMaxBytes(),
     // 1 | 2 pins the T3 orchestration protocol; auto reads the environment descriptor.
     orchestrationProtocol = process.env.T3_ORCHESTRATION_PROTOCOL || "auto",
     // Optional 401 recovery hook (t3-auth.mjs createAutoReauth); runs at most once per client.
