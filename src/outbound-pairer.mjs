@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   ensureLocalTalkWorkspace,
@@ -23,7 +24,7 @@ import { classifyFailure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId } from "./t3-client.mjs";
-import { nativeTurnProgress, nativeTurnResult, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -52,6 +53,109 @@ const offerSecrets = new WeakMap();
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_FRESH_WARMUP_RECEIPTS = 256;
+const MAX_FRESH_WARMUP_RECEIPTS_BYTES = 256 * 1024;
+
+export function defaultFreshWarmupReceiptsFile(home = os.homedir()) {
+  return path.join(home, ".tentacles", "fresh-antigravity-warmup-receipts.json");
+}
+
+function validWarmupReceiptEntry(key, proof) {
+  if (typeof key !== "string" || key.length === 0 || key.length > 512) return null;
+  const parts = key.split("\0");
+  if (parts.length !== 3 || parts.some((part) => !part)) return null;
+  if (!isRecord(proof) || proof.instanceId !== "antigravity") return null;
+  if (typeof proof.warmupTurnId !== "string" || !proof.warmupTurnId || !SAFE_ID.test(proof.warmupTurnId)) {
+    return null;
+  }
+  const warmupTurnCommandId = typeof proof.warmupTurnCommandId === "string"
+    && proof.warmupTurnCommandId.length > 0 && proof.warmupTurnCommandId.length <= 128
+    ? proof.warmupTurnCommandId
+    : null;
+  return Object.freeze({
+    ...(warmupTurnCommandId ? { warmupTurnCommandId } : {}),
+    warmupTurnId: proof.warmupTurnId,
+    instanceId: "antigravity",
+  });
+}
+
+function readFreshWarmupReceiptsFile(file) {
+  const receipts = new Map();
+  if (typeof file !== "string" || !file) return receipts;
+  let descriptor;
+  try {
+    const linkStat = fs.lstatSync(file);
+    if (linkStat.isSymbolicLink() || !linkStat.isFile()) return receipts;
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.size < 2 || stat.size > MAX_FRESH_WARMUP_RECEIPTS_BYTES) return receipts;
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return receipts;
+    if (!privateModeOk(stat.mode)) return receipts;
+    const parsed = JSON.parse(fs.readFileSync(descriptor, "utf8"));
+    if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) return receipts;
+    for (const pair of parsed.entries) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const valid = validWarmupReceiptEntry(pair[0], pair[1]);
+      if (!valid) continue;
+      if (receipts.has(pair[0])) receipts.delete(pair[0]);
+      receipts.set(pair[0], valid);
+      while (receipts.size > MAX_FRESH_WARMUP_RECEIPTS) {
+        const oldestKey = receipts.keys().next().value;
+        if (oldestKey === undefined) break;
+        receipts.delete(oldestKey);
+      }
+    }
+  } catch {
+    return new Map();
+  } finally {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch { /* ignore */ }
+    }
+  }
+  return receipts;
+}
+
+function persistFreshWarmupReceipt(file, key, proof) {
+  if (typeof file !== "string" || !file) return;
+  const valid = validWarmupReceiptEntry(key, proof);
+  if (!valid) return;
+  const dir = path.dirname(file);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = fs.lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) return;
+    const merged = readFreshWarmupReceiptsFile(file);
+    if (merged.has(key)) merged.delete(key);
+    merged.set(key, valid);
+    while (merged.size > MAX_FRESH_WARMUP_RECEIPTS) {
+      const oldestKey = merged.keys().next().value;
+      if (oldestKey === undefined) break;
+      merged.delete(oldestKey);
+    }
+    const payload = JSON.stringify({ version: 1, entries: [...merged.entries()] });
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    let fd;
+    try {
+      fd = fs.openSync(
+        tmp,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+        0o600,
+      );
+      fs.writeFileSync(fd, payload, "utf8");
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      fs.renameSync(tmp, file);
+    } catch {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
+  } catch {
+    // Best-effort durable backing; RAM map and T3 V2 projection fallback remain intact.
+  }
+}
 
 function freshWarmupReceiptKey(threadId, messageId, turnCommandId) {
   if (typeof threadId !== "string" || !threadId
@@ -329,6 +433,7 @@ export class LoopbackRuntimeAdapter {
     probeAllowedEnvKeys = [],
     probeBaseEnv,
     adoptedThreadsFile,
+    warmupReceiptsFile,
     workspaceHome,
     workspacePlatform,
     continueImpl = continueThread,
@@ -372,6 +477,11 @@ export class LoopbackRuntimeAdapter {
     this.probeBaseEnv = probeBaseEnv;
     // Local owner-only per-thread adoption grant file (never writable by remote RPC).
     this.adoptedThreadsFile = adoptedThreadsFile ?? defaultAdoptedThreadsFile(workspaceHome);
+    // Durable owner-only backing file for verified Antigravity fresh-context warm-up receipts
+    // so mid-turn pairer restarts never discard a completed long-running turn (KRA-11298).
+    this.warmupReceiptsFile = warmupReceiptsFile === undefined
+      ? defaultFreshWarmupReceiptsFile(workspaceHome)
+      : warmupReceiptsFile;
     this.workspaceHome = workspaceHome;
     this.workspacePlatform = workspacePlatform;
     // Set by the pairer from the owner's pair offer; null admits no Jack-hosted entry.
@@ -581,6 +691,29 @@ export class LoopbackRuntimeAdapter {
       if (oldestKey === undefined) break;
       this.freshAntigravityWarmupReceipts.delete(oldestKey);
     }
+    if (this.warmupReceiptsFile) {
+      persistFreshWarmupReceipt(this.warmupReceiptsFile, key, proof);
+    }
+  }
+
+  readFreshAntigravityWarmupReceipt(key) {
+    if (!key) return null;
+    const inMemory = this.freshAntigravityWarmupReceipts.get(key);
+    if (inMemory) return inMemory;
+    if (!this.warmupReceiptsFile) return null;
+    const fromDisk = readFreshWarmupReceiptsFile(this.warmupReceiptsFile).get(key) ?? null;
+    if (fromDisk) {
+      if (this.freshAntigravityWarmupReceipts.has(key)) {
+        this.freshAntigravityWarmupReceipts.delete(key);
+      }
+      this.freshAntigravityWarmupReceipts.set(key, fromDisk);
+      while (this.freshAntigravityWarmupReceipts.size > MAX_FRESH_WARMUP_RECEIPTS) {
+        const oldestKey = this.freshAntigravityWarmupReceipts.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.freshAntigravityWarmupReceipts.delete(oldestKey);
+      }
+    }
+    return fromDisk;
   }
 
   async waitForAntigravityWarmup(turn, { signal, requireFreshReceipt = false } = {}) {
@@ -1280,10 +1413,18 @@ export class LoopbackRuntimeAdapter {
     if (nativeFresh) await requireFreshProviderContext(this.client, { freshProviderContext: true, instanceId: result.instanceId });
     let warmupFresh = null;
     if (!nativeFresh && result.state !== "pending"
+      && result.deliveredAs !== "steer"
       && typeof result.turnId === "string" && result.turnId.length > 0
       && result.instanceId === "antigravity") {
       const receiptKey = freshWarmupReceiptKey(input.threadId, input.messageId, input.turnCommandId);
-      const stored = receiptKey ? this.freshAntigravityWarmupReceipts.get(receiptKey) : null;
+      const stored = (receiptKey ? this.readFreshAntigravityWarmupReceipt(receiptKey) : null)
+        ?? (rawDetail !== null
+          ? nativeWarmupFreshProof(rawDetail, {
+            threadId: input.threadId,
+            messageId: input.messageId,
+            warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT,
+          })
+          : null);
       if (stored && stored.instanceId === "antigravity") {
         await requireFreshProviderContext(this.client, { freshProviderContext: true, instanceId: result.instanceId });
         warmupFresh = { freshProviderContext: true, nativeContextGeneration: input.turnCommandId };
