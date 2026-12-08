@@ -26,11 +26,11 @@ import { GUARD_FILE } from "./talk-instruction-guard.mjs";
 // Jack; the token dies with the turn.
 export const PUBLIC_MCP_URL = "https://learn.microsoft.com/api/mcp";
 export const JACK_SERVER_NAME = "jack";
-export const BOT_CONNECTOR_PROVIDERS = Object.freeze(["claudeAgent", "codex", "antigravity"]);
+export const BOT_CONNECTOR_PROVIDERS = Object.freeze(["claudeAgent", "codex", "antigravity", "opencode"]);
 // Labs whose road is built but not yet proven by a real turn (KRA-10869). They are
 // admitted and advertised only when the owner names them for a proof run:
-// TENTACLES_JACK_TOOLS_TRY=grok,opencode,cursor. A proven lab moves into BOT_CONNECTOR_PROVIDERS.
-export const UNPROVEN_BOT_CONNECTOR_PROVIDERS = Object.freeze(["grok", "opencode", "cursor"]);
+// TENTACLES_JACK_TOOLS_TRY=grok,cursor. A proven lab moves into BOT_CONNECTOR_PROVIDERS.
+export const UNPROVEN_BOT_CONNECTOR_PROVIDERS = Object.freeze(["grok", "cursor"]);
 export function botConnectorProviders(env = process.env) {
   const tried = String(env.TENTACLES_JACK_TOOLS_TRY ?? "").split(",").map(value => value.trim());
   return Object.freeze([...BOT_CONNECTOR_PROVIDERS, ...UNPROVEN_BOT_CONNECTOR_PROVIDERS.filter(id => tried.includes(id))]);
@@ -806,7 +806,7 @@ export function writeBotConnectors(workspace, prepared, servers, { codexHome, co
   } catch { /* ignore ENOENT or transient errors */ }
   realDirectory(path.join(workspace, CODEX_DIR));
   writePrivate(path.join(workspace, CODEX_FILE), `# Written by Tentacles before every Jack Bot turn.\n${codexToml(servers)}`);
-  // Unproven: only an admitted OpenCode turn reads or writes opencode.json.
+  // Proven on OpenCode >= 2: only an OpenCode turn reads or writes opencode.json.
   if (opencode) {
     const text = `${JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: Object.fromEntries(servers.map(server => [server.name, {
       type: "remote", url: server.url, oauth: false,
