@@ -239,7 +239,9 @@ test("doctor-status advertises exactly what Jack's gate reads, only with Local T
 });
 
 test("B3 P3-2 on #109: opencode is advertised only when T3 reports OpenCode 2 or newer", async (t) => {
-  tryLab(t, "opencode");
+  const before = process.env.TENTACLES_JACK_TOOLS_TRY;
+  delete process.env.TENTACLES_JACK_TOOLS_TRY;
+  t.after(() => { if (before !== undefined) process.env.TENTACLES_JACK_TOOLS_TRY = before; });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-doctor-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const providersFor = async version => {
@@ -549,36 +551,43 @@ test("KRA-10869: Jack's own tools, a connector and the docs server reach Local O
   assert.equal(sent.some(params => Object.keys(params).some(key => key.startsWith("mcp"))), false);
 });
 
-test("KRA-10869: with the switch unset, OpenCode is main: no advert, a list refuses, and opencode.json is never read or written", async (t) => {
+test("OpenCode is promoted by default (no TENTACLES_JACK_TOOLS_TRY needed), writes opencode.json on OpenCode turns only, and advertises only on OpenCode >= 2", async (t) => {
   const before = process.env.TENTACLES_JACK_TOOLS_TRY;
   delete process.env.TENTACLES_JACK_TOOLS_TRY;
   t.after(() => { if (before !== undefined) process.env.TENTACLES_JACK_TOOLS_TRY = before; });
-  const { workspace, sent, stops, adapter } = setup();
+  assert.equal(BOT_CONNECTOR_PROVIDERS.includes("opencode"), true);
+  const { workspace, stops, adapter } = setup();
   let reads = 0;
   const inner = adapter.client;
   adapter.client = { ...inner, getSettings: async () => { reads += 1; return inner.getSettings(); } };
-  await assert.rejects(async () => adapter.originate({ workspace, message: "hi", ...opencode, ...connectors([learn]) }), /cannot use Jack tools on Local/);
-  assert.deepEqual([sent, stops, reads], [[], [], 0]);
-  assert.equal(fs.existsSync(path.join(workspace, "opencode.json")), false);
-  // No list and an empty list: no opencode.json appears, and an existing one keeps its bytes and mode.
+  // A plain OpenCode turn (no list) does not create opencode.json.
   await adapter.originate({ workspace, message: "plain", ...opencode });
-  await adapter.continue({ threadId: "t1", message: "clear", ...opencode, ...connectors([]) });
   assert.equal(fs.existsSync(path.join(workspace, "opencode.json")), false);
+  // An OpenCode turn with connectors succeeds by default and writes opencode.json.
+  await adapter.continue({ threadId: "t1", message: "hi", ...opencode, ...connectors([jack, learn]) });
   const file = path.join(workspace, "opencode.json");
+  assert.equal(fs.existsSync(file), true);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).mcp), ["jack", "microsoft-learn"]);
+  assert.equal(stops.length, 1);
+  // Clearing back to empty drops the servers cleanly.
+  await adapter.continue({ threadId: "t1", message: "clear", ...opencode, ...connectors([]) });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).mcp, {});
+  // Claude/Codex turns never read, refuse on, or modify opencode.json.
+  fs.rmSync(file);
+  fs.rmSync(path.join(workspace, ".jack-opencode-mcp"));
   const owner = '{"mcp":{"mine":{"type":"local","command":["x"]}}}\n';
   fs.writeFileSync(file, owner, { mode: 0o644 });
-  await adapter.continue({ threadId: "t1", message: "clear", ...opencode, ...connectors([]) });
   await adapter.continue({ threadId: "t1", message: "docs", ...claude, ...connectors([learn]) });
   assert.equal(fs.readFileSync(file, "utf8"), owner);
   assert.equal(fs.statSync(file).mode & 0o777, 0o644);
-  // A directory there is not even checked: main does not look at opencode.json.
   fs.rmSync(file);
   fs.mkdirSync(file);
   await adapter.continue({ threadId: "t1", message: "docs", ...claude, ...connectors([learn]) });
   assert.equal(reads, 0);
-  const report = { capabilities: { talkTurnResult: "v1" }, labs: [] };
-  const status = await new LoopbackRuntimeAdapter({ client: {}, doctorImpl: async () => report }).doctorStatus();
-  assert.deepEqual([...status.capabilities.jackMcpProviders], ["claudeAgent", "codex", "antigravity"]);
+  // Without an OpenCode >= 2 doctor row, opencode is filtered from the advert.
+  const noOpencode = { capabilities: { talkTurnResult: "v1" }, labs: [] };
+  const statusWithout = await new LoopbackRuntimeAdapter({ client: {}, doctorImpl: async () => noOpencode }).doctorStatus();
+  assert.deepEqual([...statusWithout.capabilities.jackMcpProviders], ["claudeAgent", "codex", "antigravity"]);
 });
 
 // Grok's road is unproven (no signed-in Grok on dev-workers): the owner opts in for a proof run.
