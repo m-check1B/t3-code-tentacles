@@ -645,6 +645,40 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
   };
 }
 
+/**
+ * KRA-11298: derive durable proof that an Antigravity turn's fresh native
+ * provider context was established by Tentacles' immediately preceding
+ * synthetic warm-up run on the same T3 V2 thread. Fails closed unless the
+ * immediately preceding run is a completed Antigravity run with
+ * `freshContext === true` whose user message is the exact warm-up prompt,
+ * and the target message was NOT steered into another run.
+ */
+export function nativeWarmupFreshProof(detail, { threadId, messageId, warmupPrompt }) {
+  if (typeof warmupPrompt !== "string" || !warmupPrompt) return null;
+  const projection = detail?.projection;
+  if (!isRecord(projection?.thread) || projection.thread.id !== threadId) return null;
+  const runs = validatedRuns(projection);
+  const messages = Array.isArray(projection.messages) ? projection.messages : [];
+  const { run, steered } = runForMessage(runs, messages, messageId);
+  if (!run || steered) return null;
+  const runInstance = typeof run.providerInstanceId === "string"
+    ? run.providerInstanceId
+    : (typeof run.modelSelection?.instanceId === "string" ? run.modelSelection.instanceId : null);
+  if (runInstance !== "antigravity") return null;
+  const idx = runs.findIndex((candidate) => candidate.id === run.id);
+  if (idx <= 0) return null;
+  const prev = runs[idx - 1];
+  if (!isRecord(prev) || prev.freshContext !== true || prev.status !== "completed") return null;
+  if (typeof prev.id !== "string" || !prev.id || !SAFE_RESULT_ID.test(prev.id)) return null;
+  const prevInstance = typeof prev.providerInstanceId === "string"
+    ? prev.providerInstanceId
+    : (typeof prev.modelSelection?.instanceId === "string" ? prev.modelSelection.instanceId : null);
+  if (prevInstance !== "antigravity") return null;
+  const prevUser = messages.find((message) => message?.id === prev.userMessageId);
+  if (!prevUser || prevUser.role !== "user" || prevUser.text !== warmupPrompt) return null;
+  return Object.freeze({ warmupTurnId: prev.id, instanceId: "antigravity" });
+}
+
 // ── Live turn progress (talkTurnProgress/v1, ephemeral display-only lane) ──
 
 const MAX_PROGRESS_TEXT_BYTES = 16 * 1024;

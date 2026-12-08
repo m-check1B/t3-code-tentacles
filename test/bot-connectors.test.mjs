@@ -2730,3 +2730,182 @@ test("Slice 2: a busy Antigravity thread gets no warm-up, even when this pairer 
   assert.deepEqual(sent.slice(1), [ANTIGRAVITY_WARMUP_PROMPT, "next"]);
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test("KRA-11298: Antigravity fresh warmup receipts survive mid-turn pairer restarts via disk and T3 V2 projection", async (t) => {
+  const { nativeWarmupFreshProof } = await import("../src/t3-v2.mjs");
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-durable-warmup-")));
+  fs.chmodSync(home, 0o700);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest(), "agents", scope.agentId);
+  const rawTurnResults = new Map();
+  const threadId = "t-restart-survive";
+  const makeClient = () => ({
+    getSettings: async () => ({}),
+    talkCapabilities: async () => ({
+      talkTurnResult: "v1",
+      talkFreshProviderContext: "v1",
+      talkFreshProviderContextProviders: ["antigravity"],
+    }),
+    serverCapabilities: async () => ({ talkTurnResult: "v1", talkFreshProviderContext: "v1", freshContext: true }),
+    request: async () => ({ talkTurnResult: "v1", talkFreshProviderContext: "v1", talkFreshProviderContextProviders: ["antigravity"] }),
+    shell: async () => ({ projects: [{ id: "proj-1", workspaceRoot: workspace }], threads: [] }),
+    thread: async (id) => ({
+      thread: {
+        id,
+        projectId: "proj-1",
+        worktreePath: workspace,
+        modelSelection: { instanceId: "antigravity", model: antigravity.model },
+        session: { status: "idle", providerInstanceId: "antigravity", activeTurnId: null },
+        messages: [],
+      },
+    }),
+    turnResult: async (tuple) => rawTurnResults.get(tuple.turnCommandId) ?? {
+      ...tuple, turnId: null, assistantMessageId: null, instanceId: "antigravity", model: antigravity.model, effort: null, state: "pending", outputText: null,
+    },
+    dispatch: async () => ({}),
+  });
+
+  // 1. Pairer process #1 starts fresh Antigravity turn with Jack MCP tools (records durable disk receipt).
+  const adapter1 = new LoopbackRuntimeAdapter({
+    client: makeClient(),
+    workspaceHome: home,
+    antigravityWarmupTimeoutMs: 2_000,
+    antigravityWarmupPollMs: 5,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
+      if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
+      const turn = {
+        threadId: params.threadId,
+        projectId: "proj-1",
+        messageId: params.messageId ?? "m-warm",
+        turnCommandId: params.turnCommandId ?? "c-warm",
+      };
+      if (params.freshProviderContext === true) {
+        rawTurnResults.set(turn.turnCommandId, {
+          ...turn,
+          turnId: "run-warm-1",
+          assistantMessageId: "asst-warm-1",
+          instanceId: "antigravity",
+          model: antigravity.model,
+          effort: null,
+          state: "succeeded",
+          outputText: "READY",
+          freshProviderContext: true,
+          nativeContextGeneration: turn.turnCommandId,
+        });
+      }
+      return turn;
+    },
+  });
+  adapter1.jackOrigin = ORIGIN;
+  t.after(() => adapter1.close());
+
+  const res = await adapter1.continue({
+    threadId,
+    messageId: "m-long-1",
+    turnCommandId: "c-long-1",
+    message: "Run a 30-minute Octopus task",
+    freshProviderContext: true,
+    ...antigravity,
+    ...connectors([jack]),
+  });
+
+  // Simulate long turn finishing AFTER pairer process #1 was killed and pairer process #2 booted (empty RAM Map!).
+  rawTurnResults.set("c-long-1", {
+    threadId,
+    messageId: res.messageId,
+    turnCommandId: res.turnCommandId,
+    turnId: "run-long-1",
+    assistantMessageId: "asst-long-1",
+    instanceId: "antigravity",
+    model: antigravity.model,
+    effort: "high",
+    state: "succeeded",
+    outputText: "Completed 30-minute Octopus work cleanly.",
+  });
+
+  const adapter2 = new LoopbackRuntimeAdapter({
+    client: makeClient(),
+    workspaceHome: home,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+  });
+  adapter2.jackOrigin = ORIGIN;
+  t.after(() => adapter2.close());
+  assert.equal(adapter2.freshAntigravityWarmupReceipts.size, 0, "fresh process starts with empty RAM map");
+
+  const recovered = await adapter2.turnResult({ threadId, messageId: "m-long-1", turnCommandId: "c-long-1" });
+  assert.equal(recovered.state, "succeeded");
+  assert.equal(recovered.outputText, "Completed 30-minute Octopus work cleanly.");
+  assert.equal(recovered.freshProviderContext, true);
+  assert.equal(recovered.nativeContextGeneration, "c-long-1");
+
+  // 2. Fail-closed disk security: insecure (0644) or symlinked receipt file is ignored.
+  if (process.platform !== "win32") {
+    fs.chmodSync(adapter2.warmupReceiptsFile, 0o644);
+    const adapter3 = new LoopbackRuntimeAdapter({
+      client: makeClient(),
+      workspaceHome: home,
+      prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    });
+    adapter3.jackOrigin = ORIGIN;
+    t.after(() => adapter3.close());
+    const unverified = await adapter3.turnResult({ threadId, messageId: "m-long-1", turnCommandId: "c-long-1" });
+    assert.equal(Object.hasOwn(unverified, "freshProviderContext"), false, "world-readable receipt file must be refused");
+  }
+
+  // 3. T3 V2 thread projection fallback: even with no disk receipt at all (warmupReceiptsFile: null),
+  //    adjacent completed Antigravity warmup run with freshContext: true proves fresh context;
+  //    non-adjacent, failed, wrong-prompt, wrong-provider, or steered turns fail closed.
+  const makeV2Detail = ({ prevOverrides = {}, prevText = ANTIGRAVITY_WARMUP_PROMPT, extraBetween = false, targetOverrides = {} } = {}) => ({
+    projection: {
+      thread: { id: threadId, projectId: "proj-1", worktreePath: workspace },
+      runs: [
+        {
+          id: "run:thread:1:ordinal:1",
+          ordinal: 1,
+          status: "completed",
+          userMessageId: "m-warm",
+          providerInstanceId: "antigravity",
+          freshContext: true,
+          modelSelection: { instanceId: "antigravity", model: antigravity.model },
+          ...prevOverrides,
+        },
+        ...(extraBetween ? [{
+          id: "run:thread:1:ordinal:2",
+          ordinal: 2,
+          status: "completed",
+          userMessageId: "m-mid",
+          providerInstanceId: "antigravity",
+          freshContext: false,
+          modelSelection: { instanceId: "antigravity", model: antigravity.model },
+        }] : []),
+        {
+          id: "run:thread:1:ordinal:3",
+          ordinal: 3,
+          status: "completed",
+          userMessageId: "m-real",
+          providerInstanceId: "antigravity",
+          freshContext: false,
+          modelSelection: { instanceId: "antigravity", model: antigravity.model },
+          ...targetOverrides,
+        },
+      ],
+      messages: [
+        { id: "m-warm", role: "user", runId: "run:thread:1:ordinal:1", text: prevText },
+        ...(extraBetween ? [{ id: "m-mid", role: "user", runId: "run:thread:1:ordinal:2", text: "intervening" }] : []),
+        { id: "m-real", role: "user", runId: "run:thread:1:ordinal:3", text: "Real turn" },
+        { id: "asst-real", role: "assistant", runId: "run:thread:1:ordinal:3", text: "Done", streaming: false },
+      ],
+      turnItems: [],
+    },
+  });
+
+  const validProof = nativeWarmupFreshProof(makeV2Detail(), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT });
+  assert.deepEqual(validProof, { warmupTurnId: "run:thread:1:ordinal:1", instanceId: "antigravity" });
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ extraBetween: true }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevOverrides: { freshContext: false } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevOverrides: { status: "failed" } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevText: "Not a warmup prompt" }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevOverrides: { providerInstanceId: "codex" } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+  assert.equal(nativeWarmupFreshProof(makeV2Detail({ targetOverrides: { providerInstanceId: "codex" } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+});
