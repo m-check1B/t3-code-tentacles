@@ -1417,3 +1417,272 @@ test("native-V2 turnResult and threadEvents reuse cached project roots, avoid do
   });
   await assert.rejects(restricted.turnResult(tuple), /not allowed|scope|workspace|outside|refused/i);
 });
+
+test("scopedThreadWorkspaces avoids repeat client.thread reads on threadArtifact, custom threadEvents, and harnessTrajectory while failing closed on out-of-scope and revoked adoptions", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { recordThreadEvents } = await import("../src/thread-events.mjs");
+  const { REMOTE_WORKSPACE_REFUSAL } = await import("../src/local-talk-workspace.mjs");
+
+  const home = fs.realpathSync(temporaryDirectory("scope-cache-home"));
+  const eventsDir = temporaryDirectory("scope-cache-events");
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(eventsDir, { recursive: true, force: true });
+  });
+  const allowedWorkspace = path.join(home, "allowed-ws");
+  const adoptedWorkspace = path.join(home, "adopted-ws");
+  const privateWorkspace = path.join(home, "private-ws");
+  fs.mkdirSync(allowedWorkspace, { recursive: true });
+  fs.mkdirSync(adoptedWorkspace, { recursive: true });
+  fs.mkdirSync(privateWorkspace, { recursive: true });
+
+  const allowedThread = "11111111-1111-4111-8111-111111111111";
+  const adoptedThread = "22222222-2222-4222-8222-222222222222";
+  const privateThread = "33333333-3333-4333-8333-333333333333";
+  const originatedThread = "44444444-4444-4444-8444-444444444444";
+
+  const adoptedFile = path.join(home, "adopted-threads.json");
+  fs.writeFileSync(
+    adoptedFile,
+    JSON.stringify({ version: 1, threads: { [adoptedThread]: { workspace: adoptedWorkspace } } }),
+    { mode: 0o600 },
+  );
+  fs.chmodSync(adoptedFile, 0o600);
+
+  const payload = Buffer.from("0123456789abcdef");
+  const sha = createHash("sha256").update(payload).digest("hex");
+  const when = "2026-12-10T10:00:00.000Z";
+  for (const tid of [allowedThread, adoptedThread, privateThread, originatedThread]) {
+    recordThreadEvents(tid, [{
+      eventId: "file:art-1",
+      kind: "artifact",
+      occurredAt: when,
+      payload: {
+        name: "out.bin",
+        mediaType: "application/octet-stream",
+        contentBase64: payload.toString("base64"),
+        sha256: sha,
+      },
+    }], { directory: eventsDir, state: "ready" });
+  }
+
+  const threads = {
+    [allowedThread]: { id: allowedThread, projectId: "p-allowed", worktreePath: allowedWorkspace },
+    [adoptedThread]: { id: adoptedThread, projectId: "p-adopted", worktreePath: adoptedWorkspace },
+    [privateThread]: { id: privateThread, projectId: "p-private", worktreePath: privateWorkspace },
+    [originatedThread]: { id: originatedThread, projectId: "p-allowed", worktreePath: allowedWorkspace },
+  };
+  const threadCalls = [];
+  const customEventsCalls = [];
+  const client = {
+    thread: async (id) => {
+      threadCalls.push(id);
+      return { thread: threads[id] };
+    },
+    snapshot: async () => ({
+      projects: [
+        { id: "p-allowed", workspaceRoot: allowedWorkspace },
+        { id: "p-adopted", workspaceRoot: adoptedWorkspace },
+        { id: "p-private", workspaceRoot: privateWorkspace },
+      ],
+      threads: Object.values(threads),
+    }),
+  };
+
+  const adapter = new LoopbackRuntimeAdapter({
+    client,
+    workspaceHome: home,
+    allowedWorkspaces: [allowedWorkspace],
+    adoptedThreadsFile: adoptedFile,
+    threadEventsDirectory: eventsDir,
+    prepareTalkWorkspaceImpl: async () => false,
+    observeImpl: async () => ({
+      projects: [
+        { id: "p-allowed", workspaceRoot: allowedWorkspace },
+        { id: "p-adopted", workspaceRoot: adoptedWorkspace },
+        { id: "p-private", workspaceRoot: privateWorkspace },
+      ],
+      threads: [threads[allowedThread], threads[adoptedThread], threads[privateThread]],
+      activeTurns: [],
+    }),
+    originateImpl: async () => ({ threadId: originatedThread, projectId: "p-allowed", messageId: "m-o", turnCommandId: "c-o" }),
+    threadEventsImpl: async (_client, params) => {
+      customEventsCalls.push(params.threadId);
+      return { threadId: params.threadId, afterSequence: params.afterSequence ?? 0, events: [], nextSequence: 0, hasMore: false };
+    },
+  });
+
+  // 1. seats() populates scopedThreadWorkspaces for allowed + adopted threads, never private threads.
+  await adapter.seats();
+  assert.equal(adapter.scopedThreadWorkspaces.has(allowedThread), true);
+  assert.equal(adapter.scopedThreadWorkspaces.has(adoptedThread), true);
+  assert.equal(adapter.scopedThreadWorkspaces.has(privateThread), false);
+  assert.equal(threadCalls.length, 0);
+
+  // 2. Repeated threadArtifact chunks + custom threadEvents + harnessTrajectory do ZERO client.thread() reads.
+  const chunk1 = await adapter.threadArtifact({ threadId: allowedThread, eventId: "file:art-1", offset: 0, limit: 8 });
+  const chunk2 = await adapter.threadArtifact({ threadId: allowedThread, eventId: "file:art-1", offset: 8, limit: 8 });
+  assert.equal(Buffer.concat([Buffer.from(chunk1.contentBase64, "base64"), Buffer.from(chunk2.contentBase64, "base64")]).toString(), "0123456789abcdef");
+  await adapter.threadEvents({ threadId: allowedThread });
+  await adapter.threadEvents({ threadId: allowedThread, afterSequence: 1 });
+  await adapter.harnessTrajectory({ threadId: allowedThread });
+  assert.equal(threadCalls.length, 0, "cached in-scope thread must perform 0 client.thread() calls");
+  assert.deepEqual(customEventsCalls, [allowedThread, allowedThread]);
+
+  // 3. originate() also populates scopedThreadWorkspaces so immediate threadArtifact / threadEvents need 0 thread reads.
+  await adapter.originate({ workspace: allowedWorkspace, title: "Orig", message: "hello", runtimeMode: "full-access" });
+  assert.equal(adapter.scopedThreadWorkspaces.has(originatedThread), true);
+  await adapter.threadArtifact({ threadId: originatedThread, eventId: "file:art-1" });
+  await adapter.threadEvents({ threadId: originatedThread });
+  assert.equal(threadCalls.length, 0, "originated thread must perform 0 client.thread() calls on artifact/events");
+
+  // 4. Uncached private thread still checks live scope and fails closed with REMOTE_WORKSPACE_REFUSAL.
+  await assert.rejects(() => adapter.threadArtifact({ threadId: privateThread, eventId: "file:art-1" }), new RegExp(REMOTE_WORKSPACE_REFUSAL));
+  await assert.rejects(() => adapter.threadEvents({ threadId: privateThread }), new RegExp(REMOTE_WORKSPACE_REFUSAL));
+  assert.equal(adapter.scopedThreadWorkspaces.has(privateThread), false);
+  assert.deepEqual(threadCalls, [privateThread, privateThread]);
+
+  // 5. Revoking adoption immediately refuses cached threadArtifact & threadEvents and evicts the cache entry.
+  await adapter.threadArtifact({ threadId: adoptedThread, eventId: "file:art-1" });
+  assert.equal(threadCalls.length, 2, "valid adopted thread hit cache with 0 extra thread() calls");
+  fs.writeFileSync(adoptedFile, JSON.stringify({ version: 1, threads: {} }), { mode: 0o600 });
+  await assert.rejects(() => adapter.threadArtifact({ threadId: adoptedThread, eventId: "file:art-1" }), new RegExp(REMOTE_WORKSPACE_REFUSAL));
+  assert.equal(adapter.scopedThreadWorkspaces.has(adoptedThread), false);
+  await assert.rejects(() => adapter.threadEvents({ threadId: adoptedThread }), new RegExp(REMOTE_WORKSPACE_REFUSAL));
+
+  // 6. Cache stays strictly bounded to 2048 entries.
+  for (let i = 0; i < 2100; i += 1) {
+    adapter.rememberScopedThreadWorkspace(`thread-bound-${i}`, allowedWorkspace);
+  }
+  assert.equal(adapter.scopedThreadWorkspaces.size, 2048);
+  assert.equal(adapter.scopedThreadWorkspaces.has("thread-bound-0"), false);
+  assert.equal(adapter.scopedThreadWorkspaces.has("thread-bound-2099"), true);
+});
+
+test("waitForAntigravityWarmup defaults to 500ms polling and avoids redundant full-thread fetches on native-V2", async () => {
+  const threadId = "55555555-5555-4555-8555-555555555555";
+  const messageId = "m-warm-v2";
+  const turnCommandId = "c-warm-v2";
+
+  // 1. Default poll interval is >= 500ms (never sub-500ms polling against large threads).
+  const defaultAdapter = new LoopbackRuntimeAdapter({ client: {} });
+  assert.equal(defaultAdapter.antigravityWarmupPollMs, 500);
+
+  // 2. Native-V2 with shell(): polls lightweight shell while running (0 full-thread reads),
+  //    then reads full thread detail ONCE when idle and verifies fresh receipt with 0 client.thread() calls!
+  let shellPolls = 0;
+  let detailReads = 0;
+  let threadReads = 0;
+  const v2Detail = {
+    snapshotSequence: 42,
+    projection: {
+      thread: {
+        id: threadId,
+        projectId: "proj-1",
+        title: "Large AG thread",
+        worktreePath: "/synthetic/bot-workspace",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        modelSelection: { provider: "antigravity", instanceId: "antigravity", model: "gemini-4-neon" },
+        createdAt: "2026-12-10T10:00:00.000Z",
+        updatedAt: "2026-12-10T10:00:05.000Z",
+      },
+      runs: [
+        {
+          id: `run:thread:${threadId}:ordinal:1`,
+          ordinal: 1,
+          status: "completed",
+          userMessageId: messageId,
+          providerInstanceId: "antigravity",
+          freshContext: true,
+          modelSelection: { provider: "antigravity", instanceId: "antigravity", model: "gemini-4-neon" },
+        },
+      ],
+      messages: [
+        { id: messageId, role: "user", runId: `run:thread:${threadId}:ordinal:1`, text: "warmup", createdAt: "2026-12-10T10:00:01.000Z" },
+        { id: "asst-warm-1", role: "assistant", runId: `run:thread:${threadId}:ordinal:1`, text: "READY", streaming: false, createdAt: "2026-12-10T10:00:04.000Z" },
+      ],
+      providerThreads: [{ providerInstanceId: "antigravity", status: "idle", pendingBackgroundTasks: [] }],
+      turnItems: [],
+      runtimeRequests: [],
+    },
+  };
+
+  const clientWithShell = {
+    turnResultSource: "native-v2",
+    protocol: async () => 2,
+    talkCapabilities: async () => ({ talkTurnResult: "v1", talkFreshProviderContext: "v1", talkFreshProviderContextProviders: ["antigravity"] }),
+    shell: async () => {
+      shellPolls += 1;
+      const stillRunning = shellPolls < 3;
+      return {
+        projects: [{ id: "proj-1", workspaceRoot: "/synthetic/bot-workspace" }],
+        threads: [{
+          id: threadId,
+          session: stillRunning
+            ? { status: "running", activeTurnId: `run:thread:${threadId}:ordinal:1` }
+            : { status: "stopped", activeTurnId: null },
+        }],
+      };
+    },
+    request: async (pathname) => {
+      assert.equal(pathname, `/api/orchestration/threads/${threadId}`);
+      detailReads += 1;
+      return v2Detail;
+    },
+    thread: async () => {
+      threadReads += 1;
+      throw new Error("waitUntilIdle must not re-fetch client.thread when rawDetail already proves idle");
+    },
+  };
+
+  const adapter = new LoopbackRuntimeAdapter({
+    client: clientWithShell,
+    allowedWorkspaces: ["/synthetic/bot-workspace"],
+    antigravityWarmupTimeoutMs: 2_000,
+    antigravityWarmupPollMs: 5,
+  });
+
+  const outcome = await adapter.waitForAntigravityWarmup(
+    { threadId, messageId, turnCommandId },
+    { requireFreshReceipt: true },
+  );
+  assert.equal(outcome.warmed, true);
+  assert.equal(outcome.freshProof?.warmupTurnId, `run:thread:${threadId}:ordinal:1`);
+  assert.equal(outcome.freshProof?.warmupTurnCommandId, turnCommandId);
+  assert.equal(outcome.freshProof?.instanceId, "antigravity");
+  assert.equal(shellPolls, 3, "lightweight shell polled while warmup was running");
+  assert.equal(detailReads, 1, "full thread detail read exactly once after shell turned idle");
+  assert.equal(threadReads, 0, "zero redundant client.thread() reads in waitUntilIdle");
+
+  // 3. Native-V2 without shell(): still reuses rawDetail session state with 0 redundant client.thread() reads.
+  let detailReadsNoShell = 0;
+  let threadReadsNoShell = 0;
+  const adapterNoShell = new LoopbackRuntimeAdapter({
+    client: {
+      turnResultSource: "native-v2",
+      protocol: async () => 2,
+      talkCapabilities: async () => ({ talkTurnResult: "v1" }),
+      request: async (pathname) => {
+        assert.equal(pathname, `/api/orchestration/threads/${threadId}`);
+        detailReadsNoShell += 1;
+        return v2Detail;
+      },
+      thread: async () => {
+        threadReadsNoShell += 1;
+        throw new Error("must not call client.thread when rawDetail already proves idle");
+      },
+    },
+    allowedWorkspaces: ["/synthetic/bot-workspace"],
+    antigravityWarmupTimeoutMs: 2_000,
+    antigravityWarmupPollMs: 5,
+  });
+
+  const outcomeNoShell = await adapterNoShell.waitForAntigravityWarmup(
+    { threadId, messageId, turnCommandId },
+    { requireFreshReceipt: true },
+  );
+  assert.equal(outcomeNoShell.warmed, true);
+  assert.equal(detailReadsNoShell, 1);
+  assert.equal(threadReadsNoShell, 0);
+});

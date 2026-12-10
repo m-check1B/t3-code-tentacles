@@ -54,6 +54,7 @@ const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_FRESH_WARMUP_RECEIPTS = 256;
 const MAX_FRESH_WARMUP_RECEIPTS_BYTES = 256 * 1024;
+const MAX_SCOPED_THREAD_WORKSPACES = 2048;
 
 export function defaultFreshWarmupReceiptsFile(home = os.homedir()) {
   return path.join(home, ".tentacles", "fresh-antigravity-warmup-receipts.json");
@@ -447,7 +448,7 @@ export class LoopbackRuntimeAdapter {
     codexFiles = codexOuterFiles(),
     antigravityProxy = createAntigravityMcpProxy(),
     antigravityWarmupTimeoutMs = 24_000,
-    antigravityWarmupPollMs = 150,
+    antigravityWarmupPollMs = 500,
     projectRootsTtlMs = 300_000,
     now = Date.now,
   }) {
@@ -504,6 +505,11 @@ export class LoopbackRuntimeAdapter {
     // Workspace allowlist policy is still checked fresh on every RPC.
     this.projectRootsCache = new Map();
     this.projectRootsRefresh = null;
+    // Bounded LRU map of threadId -> workspace for confirmed in-scope threads so
+    // repeated scope-only checks (thread-artifact, harness-trajectory, interrupt,
+    // custom threadEventsImpl) avoid re-downloading large full-thread JSON payloads.
+    // Every cache hit still re-verifies isWorkspaceAllowed / isThreadAdopted fresh.
+    this.scopedThreadWorkspaces = new Map();
     this.inFlightTurnResults = new Map();
     // Tracks threadIds whose live antigravity acp session has already completed Turn 1
     // with `.agents/plugins/jack-tools` configured, so warm-up runs once per cold session.
@@ -519,7 +525,7 @@ export class LoopbackRuntimeAdapter {
       readThread: (threadId) => this.client.thread(threadId),
       dispatch: (command) => this.client.dispatch(command),
       withThreadLock: this.withThreadLock,
-      assertThreadInScope: (threadId) => this.requireThreadInScope(threadId),
+      assertThreadInScope: (threadId) => this.requireCachedThreadInScope(threadId),
       ...interruptOptions,
     });
   }
@@ -572,6 +578,43 @@ export class LoopbackRuntimeAdapter {
     return typeof project?.workspaceRoot === "string" && project.workspaceRoot !== "" ? project.workspaceRoot : null;
   }
 
+  rememberScopedThreadWorkspace(threadId, workspace) {
+    if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) return;
+    if (typeof workspace !== "string" || workspace === "") return;
+    if (this.scopedThreadWorkspaces.has(threadId)) {
+      this.scopedThreadWorkspaces.delete(threadId);
+    }
+    this.scopedThreadWorkspaces.set(threadId, workspace);
+    while (this.scopedThreadWorkspaces.size > MAX_SCOPED_THREAD_WORKSPACES) {
+      const oldestKey = this.scopedThreadWorkspaces.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.scopedThreadWorkspaces.delete(oldestKey);
+    }
+  }
+
+  getCachedScopedThreadWorkspace(threadId) {
+    if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) return null;
+    const workspace = this.scopedThreadWorkspaces.get(threadId);
+    if (workspace === undefined) return null;
+    if (this.isWorkspaceAllowed(workspace) || this.isThreadAdopted(threadId, workspace)) {
+      this.scopedThreadWorkspaces.delete(threadId);
+      this.scopedThreadWorkspaces.set(threadId, workspace);
+      return workspace;
+    }
+    this.scopedThreadWorkspaces.delete(threadId);
+    return null;
+  }
+
+  async requireCachedThreadInScope(threadId) {
+    if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) {
+      throw new Error(REMOTE_WORKSPACE_REFUSAL);
+    }
+    const cached = this.getCachedScopedThreadWorkspace(threadId);
+    if (cached !== null) return cached;
+    const { workspace } = await this.readScopedThread(threadId);
+    return workspace;
+  }
+
   async readScopedThread(threadId, { wantNativeV2Detail = false } = {}) {
     if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
@@ -607,6 +650,7 @@ export class LoopbackRuntimeAdapter {
     if (!this.isWorkspaceAllowed(workspace) && !this.isThreadAdopted(threadId, workspace)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
+    this.rememberScopedThreadWorkspace(threadId, workspace);
     return { workspace, thread, rawDetail, threadResponse: response };
   }
 
@@ -633,7 +677,10 @@ export class LoopbackRuntimeAdapter {
       const workspace = await resolveThreadWorkspace(this.client, thread, projectsById ?? new Map());
       if (!this.isWorkspaceAllowed(workspace) && !this.isThreadAdopted(thread.id, workspace)) continue;
       allowedThreads.push(thread);
-      if (typeof thread.id === "string") allowedThreadIds.add(thread.id);
+      if (typeof thread.id === "string") {
+        allowedThreadIds.add(thread.id);
+        this.rememberScopedThreadWorkspace(thread.id, workspace);
+      }
     }
     const allowedActiveTurns = Array.isArray(observed.activeTurns)
       ? observed.activeTurns.filter((turn) => isRecord(turn) && typeof turn.threadId === "string" && allowedThreadIds.has(turn.threadId))
@@ -735,16 +782,55 @@ export class LoopbackRuntimeAdapter {
       if (signal?.aborted) return;
       try { await delay(ms, undefined, { signal }); } catch {}
     };
-    const readResult = async () => {
-      const tuple = { threadId: turn.threadId, messageId: turn.messageId, turnCommandId: turn.turnCommandId };
-      return typeof this.client.turnResult === "function"
-        ? await this.client.turnResult(tuple)
-        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: tuple });
-    };
+    let isNativeV2 = false;
+    if (canTurnResult
+      && typeof this.client.request === "function"
+      && typeof this.client.protocol === "function"
+      && typeof this.client.talkCapabilities === "function") {
+      if (this.client.turnResultSource === undefined) {
+        try { await this.client.talkCapabilities({ signal }); } catch { /* fall back to standard path */ }
+      }
+      try {
+        isNativeV2 = this.client.turnResultSource === "native-v2" && await this.client.protocol({ signal }) === V2_PROTOCOL;
+      } catch {
+        isNativeV2 = false;
+      }
+    }
     const sessionIsIdle = (thread) => {
       const session = thread?.session;
       if (!isRecord(session)) return true;
       return session.activeTurnId == null && !["running", "starting"].includes(session.status);
+    };
+    // Lightweight native-V2 shell probe (~KB) to avoid repeatedly downloading large
+    // full-thread JSON payloads while the warm-up turn is still running or draining.
+    const probeShellIdle = async () => {
+      if (!isNativeV2 || typeof this.client.shell !== "function") return null;
+      try {
+        const snapshot = await this.client.shell({ signal });
+        const match = (Array.isArray(snapshot?.threads) ? snapshot.threads : [])
+          .find((entry) => isRecord(entry) && entry.id === turn.threadId);
+        return match ? sessionIsIdle(match) : null;
+      } catch {
+        return null;
+      }
+    };
+    const readResult = async () => {
+      const tuple = { threadId: turn.threadId, messageId: turn.messageId, turnCommandId: turn.turnCommandId };
+      if (isNativeV2) {
+        requireFullThreadId(turn.threadId);
+        const rawDetail = await this.client.request(
+          `/api/orchestration/threads/${encodeURIComponent(turn.threadId)}`,
+          { signal },
+        );
+        return {
+          result: nativeTurnResult(rawDetail, tuple, { now: this.now() }),
+          thread: threadDetailToV1(rawDetail, turn.threadId).thread,
+        };
+      }
+      const result = typeof this.client.turnResult === "function"
+        ? await this.client.turnResult(tuple)
+        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: tuple });
+      return { result, thread: null };
     };
     const interruptWarmup = async () => {
       if (!hasTuple || typeof this.client.dispatch !== "function") return null;
@@ -762,21 +848,40 @@ export class LoopbackRuntimeAdapter {
       }
     };
     const waitUntilIdle = async (idleDeadline = deadline) => {
-      if (!canReadThread) return true;
+      if (!canReadThread && !(isNativeV2 && (typeof this.client.shell === "function" || typeof this.client.request === "function"))) {
+        return true;
+      }
       while (!signal?.aborted && Date.now() < idleDeadline) {
-        try {
-          const response = await this.client.thread(turn.threadId);
-          const thread = response?.thread ?? response;
-          if (sessionIsIdle(thread)) return true;
-        } catch {
-          // Transient read error: retry until deadline.
+        const shellIdle = await probeShellIdle();
+        if (shellIdle === true) return true;
+        if (shellIdle === null) {
+          try {
+            if (canReadThread) {
+              const response = await this.client.thread(turn.threadId);
+              const thread = response?.thread ?? response;
+              if (sessionIsIdle(thread)) return true;
+            } else if (isNativeV2) {
+              requireFullThreadId(turn.threadId);
+              const rawDetail = await this.client.request(
+                `/api/orchestration/threads/${encodeURIComponent(turn.threadId)}`,
+                { signal },
+              );
+              if (sessionIsIdle(threadDetailToV1(rawDetail, turn.threadId).thread)) return true;
+            } else {
+              return true;
+            }
+          } catch {
+            // Transient read error: retry until deadline.
+          }
         }
         await sleep(Math.min(this.antigravityWarmupPollMs, Math.max(0, idleDeadline - Date.now())));
       }
       return false;
     };
-    const evaluateResult = async (result, idleDeadline = deadline) => {
-      const idle = await waitUntilIdle(idleDeadline);
+    const evaluateResult = async (result, idleDeadline = deadline, prefetchedThread = null) => {
+      const idle = prefetchedThread && sessionIsIdle(prefetchedThread)
+        ? true
+        : await waitUntilIdle(idleDeadline);
       if (signal?.aborted) return null;
       if (!idle) return null; // Still busy at deadline: interrupt & fail rather than dispatching onto busy session.
       if (requireFreshReceipt) {
@@ -805,12 +910,16 @@ export class LoopbackRuntimeAdapter {
 
     while (!signal?.aborted && Date.now() < deadline) {
       if (canTurnResult) {
-        let result = null;
-        try { result = await readResult(); } catch { result = null; }
-        if (isRecord(result) && typeof result.state === "string" && result.state !== "pending") {
-          const settled = await evaluateResult(result);
-          if (settled === null) break;
-          return settled;
+        const shellIdle = await probeShellIdle();
+        if (shellIdle !== false) {
+          let observation = null;
+          try { observation = await readResult(); } catch { observation = null; }
+          const result = observation?.result ?? null;
+          if (isRecord(result) && typeof result.state === "string" && result.state !== "pending") {
+            const settled = await evaluateResult(result, deadline, observation?.thread ?? null);
+            if (settled === null) break;
+            return settled;
+          }
         }
       } else if (canReadThread) {
         let response = null;
@@ -836,10 +945,10 @@ export class LoopbackRuntimeAdapter {
     // observed already_terminal/succeeded, verify and reuse it instead of dropping the
     // real user turn and leaving an orphaned session reset.
     if (canTurnResult && interruptRes?.status === "already_terminal" && interruptRes?.outcome === "succeeded") {
-      let lateResult = null;
-      try { lateResult = await readResult(); } catch { lateResult = null; }
-      if (isRecord(lateResult) && lateResult.state === "succeeded") {
-        const settled = await evaluateResult(lateResult, Date.now() + 1_500);
+      let late = null;
+      try { late = await readResult(); } catch { late = null; }
+      if (isRecord(late?.result) && late.result.state === "succeeded") {
+        const settled = await evaluateResult(late.result, Date.now() + 1_500, late.thread);
         if (settled) return settled;
       }
     }
@@ -858,6 +967,7 @@ export class LoopbackRuntimeAdapter {
       if (needsFresh) throw new Error("Antigravity warm-up did not establish fresh provider context");
       return warmup;
     }
+    this.rememberScopedThreadWorkspace(warmup.threadId, admitted.workspace);
     const controller = new AbortController();
     this.activeWarmups.set(warmup.threadId, controller);
     let warmed = false;
@@ -919,10 +1029,13 @@ export class LoopbackRuntimeAdapter {
     const dispatch = async () => {
       // A new thread starts a new lab session, so no restart is needed here.
       await this.writeConnectors(admitted.workspace, { servers, scope, instanceId: admitted.instanceId });
-      if (admitted.instanceId === "antigravity" && servers?.length > 0) {
-        return this.originateWarmAntigravity(admitted);
+      const result = admitted.instanceId === "antigravity" && servers?.length > 0
+        ? await this.originateWarmAntigravity(admitted)
+        : await this.originateImpl(this.client, admitted);
+      if (isRecord(result) && typeof result.threadId === "string") {
+        this.rememberScopedThreadWorkspace(result.threadId, admitted.workspace);
       }
-      return this.originateImpl(this.client, admitted);
+      return result;
     };
     return admitted.freshProviderContext === true || admitted.fixedTitle === true
       ? requireFreshProviderContext(this.client, admitted).then(dispatch) : dispatch();
@@ -1135,14 +1248,22 @@ export class LoopbackRuntimeAdapter {
 
   async threadArtifact(params) {
     const input = requireRecord(params, "thread-artifact params");
-    await this.requireThreadInScope(input.threadId);
+    await this.requireCachedThreadInScope(input.threadId);
     return threadArtifact(input, { directory: this.threadEventsDirectory });
   }
 
   async threadEvents(params) {
     const input = requireRecord(params, "thread-events params");
+    if (this.threadEventsImpl !== threadEvents) {
+      await this.requireCachedThreadInScope(input.threadId);
+      return this.threadEventsImpl(this.client, input, { directory: this.threadEventsDirectory });
+    }
+    const cachedWorkspace = this.getCachedScopedThreadWorkspace(input.threadId);
+    if (cachedWorkspace !== null) {
+      return this.threadEventsImpl(this.client, input, { directory: this.threadEventsDirectory });
+    }
     const scoped = await this.readScopedThread(input.threadId);
-    const options = this.threadEventsImpl === threadEvents && isRecord(scoped.threadResponse?.thread)
+    const options = isRecord(scoped.threadResponse?.thread)
       ? { directory: this.threadEventsDirectory, prefetchedResponse: scoped.threadResponse }
       : { directory: this.threadEventsDirectory };
     return this.threadEventsImpl(this.client, input, options);
@@ -1222,7 +1343,7 @@ export class LoopbackRuntimeAdapter {
     const allowedKeys = new Set(["threadId", "turnId", "probeRunId", "maxBytes", "maxExcerptChars", "afterSequence"]);
     const unknown = Object.keys(input).find((key) => !allowedKeys.has(key));
     if (unknown) throw new Error(`harness-trajectory does not accept remote parameter ${unknown}`);
-    await this.requireThreadInScope(input.threadId);
+    await this.requireCachedThreadInScope(input.threadId);
     const afterSequence = input.afterSequence ?? 0;
     const events = readThreadJournal(input.threadId, {
       directory: this.threadEventsDirectory,
