@@ -15,7 +15,7 @@ import { buildTrajectoryFromEvents } from "./harness-trajectory.mjs";
 import { materialiseHarness } from "./harness-materialise.mjs";
 import { executeHarnessProbe } from "./harness-probe-exec.mjs";
 import { refusalOf } from "./refusal-codes.mjs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { continueThread, doctor, labVersion, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
 import { requireFreshFlags, requireFreshProviderContext } from "./fresh-provider-context.mjs";
@@ -23,7 +23,7 @@ import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus } 
 import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
-import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId } from "./t3-client.mjs";
+import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
 import { nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
@@ -48,6 +48,7 @@ export const REMOTE_RPC_METHODS = Object.freeze(["seats", "originate", "continue
 export const HARNESS_RPC_METHODS = Object.freeze(["harness-surface", "harness-trajectory", "harness-materialise", "harness-probe"]);
 // Opt-in like interrupt: advertised only once Sphere knows the method.
 export const ORIGINATE_LOOKUP_RPC_METHOD = "originate-lookup";
+export const THREAD_SHELL_RPC_METHOD = "thread-shell";
 
 const offerSecrets = new WeakMap();
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -56,8 +57,19 @@ const MAX_FRESH_WARMUP_RECEIPTS = 256;
 const MAX_FRESH_WARMUP_RECEIPTS_BYTES = 256 * 1024;
 const MAX_SCOPED_THREAD_WORKSPACES = 2048;
 const MAX_UNRESOLVED_WARMUPS = 256;
+const MAX_DISPATCHED_CONTINUES = 512;
+const MAX_PENDING_TURN_IDENTITIES = 256;
 const FRESH_TURN_BUSY_REFUSAL = "Thread already has an active turn; wait for it to finish or stop it before starting a fresh turn";
 const UNRESOLVED_WARMUP_REFUSAL = "Previous Antigravity session warm-up is still active; wait for it to finish or stop it before starting another turn";
+
+function digestMessage(text) {
+  return createHash("sha256").update(typeof text === "string" ? text : "").digest("hex");
+}
+
+function dispatchedContinueKey(threadId, messageId) {
+  if (typeof threadId !== "string" || !threadId || typeof messageId !== "string" || !messageId) return null;
+  return `${threadId}\0${messageId}`;
+}
 
 function threadHasActiveTurn(thread) {
   const session = thread?.session;
@@ -538,6 +550,12 @@ export class LoopbackRuntimeAdapter {
     // Bounded FIFO map of verified T3 fresh-context receipts from synthetic Antigravity
     // warm-up turns, keyed by `${threadId}\0${messageId}\0${turnCommandId}` of the real turn.
     this.freshAntigravityWarmupReceipts = new Map();
+    // Bounded LRU map of recently dispatched continues (`${threadId}\0${messageId}`) so
+    // same-process retries preserve idempotency without downloading full thread history.
+    this.dispatchedContinues = new Map();
+    // Bounded LRU map of pending native-V2 turn identities (`${threadId}\0${messageId}\0${turnCommandId}`)
+    // so non-progress polls check lightweight shell while the exact run is still active.
+    this.pendingTurnIdentities = new Map();
     this.withThreadLock = createThreadLock();
     this.interrupter = new TurnInterrupter({
       readTurnResult: (tuple) => this.turnResult(tuple),
@@ -580,10 +598,12 @@ export class LoopbackRuntimeAdapter {
     if (typeof projectId !== "string" || projectId === "") return null;
     const cached = this.projectRootsCache.get(projectId);
     if (cached && cached.expiresAt > this.now()) return cached.root;
-    if (!this.client || (typeof this.client.snapshot !== "function" && typeof this.client.shell !== "function")) return null;
+    if (!this.client || (typeof this.client.cachedShell !== "function" && typeof this.client.snapshot !== "function" && typeof this.client.shell !== "function")) return null;
     if (!this.projectRootsRefresh) {
       this.projectRootsRefresh = Promise.resolve()
-        .then(() => readOrchestrationSnapshot(this.client))
+        .then(() => (typeof this.client.cachedShell === "function" && this.client.protocolVersion === V2_PROTOCOL
+          ? this.client.cachedShell()
+          : readOrchestrationSnapshot(this.client)))
         .then((snapshot) => {
           this.rememberProjectRoots(snapshot?.projects);
           return snapshot;
@@ -635,13 +655,38 @@ export class LoopbackRuntimeAdapter {
     return workspace;
   }
 
-  async readScopedThread(threadId, { wantNativeV2Detail = false } = {}) {
+  async readScopedThread(threadId, { wantNativeV2Detail = false, preferShell = !wantNativeV2Detail, fresh = false } = {}) {
     if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
     let rawDetail = null;
     let response = null;
-    if (wantNativeV2Detail
+    let fromShell = false;
+    if (preferShell
+      && !wantNativeV2Detail
+      && typeof this.client.threadShell === "function"
+      && typeof this.client.protocol === "function") {
+      let isV2 = false;
+      try { isV2 = await this.client.protocol() === V2_PROTOCOL; } catch { isV2 = false; }
+      if (isV2) {
+        let shellThread = null;
+        try {
+          shellThread = await this.client.threadShell(threadId, { fresh });
+        } catch (error) {
+          if (error instanceof T3AuthError) throw error;
+          shellThread = null;
+        }
+        if (shellThread) {
+          if (Array.isArray(this.client.shellCache?.snapshot?.projects)) {
+            this.rememberProjectRoots(this.client.shellCache.snapshot.projects);
+          }
+          response = { thread: shellThread };
+          fromShell = true;
+        }
+      }
+    }
+    if (response === null
+      && wantNativeV2Detail
       && typeof this.client.request === "function"
       && typeof this.client.protocol === "function"
       && typeof this.client.talkCapabilities === "function") {
@@ -671,12 +716,49 @@ export class LoopbackRuntimeAdapter {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
     this.rememberScopedThreadWorkspace(threadId, workspace);
-    return { workspace, thread, rawDetail, threadResponse: response };
+    return { workspace, thread, rawDetail, threadResponse: fromShell ? null : response, fromShell };
   }
 
-  async requireThreadInScope(threadId) {
-    const { workspace, thread } = await this.readScopedThread(threadId);
-    return { workspace, thread };
+  async requireThreadInScope(threadId, { fresh = false } = {}) {
+    const { workspace, thread, fromShell } = await this.readScopedThread(threadId, { preferShell: true, fresh });
+    return { workspace, thread, fromShell };
+  }
+
+  recordDispatchedContinue(threadId, messageId, message, turnCommandId) {
+    const key = dispatchedContinueKey(threadId, messageId);
+    if (!key) return;
+    if (this.dispatchedContinues.has(key)) this.dispatchedContinues.delete(key);
+    this.dispatchedContinues.set(key, Object.freeze({
+      messageDigest: digestMessage(message),
+      turnCommandId: typeof turnCommandId === "string" ? turnCommandId : null,
+    }));
+    while (this.dispatchedContinues.size > MAX_DISPATCHED_CONTINUES) {
+      const oldestKey = this.dispatchedContinues.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.dispatchedContinues.delete(oldestKey);
+    }
+  }
+
+  readDispatchedContinue(threadId, messageId) {
+    const key = dispatchedContinueKey(threadId, messageId);
+    if (!key) return null;
+    const entry = this.dispatchedContinues.get(key) ?? null;
+    if (entry) {
+      this.dispatchedContinues.delete(key);
+      this.dispatchedContinues.set(key, entry);
+    }
+    return entry;
+  }
+
+  rememberPendingTurnIdentity(key, identity) {
+    if (!key) return;
+    if (this.pendingTurnIdentities.has(key)) this.pendingTurnIdentities.delete(key);
+    this.pendingTurnIdentities.set(key, identity);
+    while (this.pendingTurnIdentities.size > MAX_PENDING_TURN_IDENTITIES) {
+      const oldestKey = this.pendingTurnIdentities.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingTurnIdentities.delete(oldestKey);
+    }
   }
 
   async seats() {
@@ -798,13 +880,24 @@ export class LoopbackRuntimeAdapter {
       || Array.isArray(thread.providerThreads)
       || typeof session.providerThreadStatus === "string";
     if (isV2) {
-      const liveV2 = Array.isArray(thread.providerThreads)
-        ? thread.providerThreads.some((entry) => isRecord(entry)
-          && (!entry.providerInstanceId || entry.providerInstanceId === "antigravity")
-          && (entry.status === "idle" || entry.status === "active"))
-        : (session.providerThreadStatus === "idle" || session.providerThreadStatus === "active");
-      if (liveV2) {
-        this.warmAntigravityThreads.add(threadId);
+      const hasV2ProviderSignal = Array.isArray(thread.providerThreads)
+        || typeof session.providerThreadStatus === "string";
+      if (hasV2ProviderSignal) {
+        const liveV2 = Array.isArray(thread.providerThreads)
+          ? thread.providerThreads.some((entry) => isRecord(entry)
+            && (!entry.providerInstanceId || entry.providerInstanceId === "antigravity")
+            && (entry.status === "idle" || entry.status === "active"))
+          : (session.providerThreadStatus === "idle" || session.providerThreadStatus === "active");
+        if (liveV2) {
+          this.warmAntigravityThreads.add(threadId);
+          return false;
+        }
+        this.warmAntigravityThreads.delete(threadId);
+        return true;
+      }
+      // Shell-only V2 summaries omit providerThreads; trust in-process warm state
+      // unless the session errored or was explicitly restarted.
+      if (this.warmAntigravityThreads.has(threadId) && session.status !== "error") {
         return false;
       }
       this.warmAntigravityThreads.delete(threadId);
@@ -896,11 +989,16 @@ export class LoopbackRuntimeAdapter {
     // Lightweight native-V2 shell probe (~KB) to avoid repeatedly downloading large
     // full-thread JSON payloads while the warm-up turn is still running or draining.
     const probeShellIdle = async () => {
-      if (!isNativeV2 || typeof this.client.shell !== "function") return null;
+      if (!isNativeV2 || (typeof this.client.threadShell !== "function" && typeof this.client.shell !== "function")) return null;
       try {
-        const snapshot = await this.client.shell({ signal });
-        const match = (Array.isArray(snapshot?.threads) ? snapshot.threads : [])
-          .find((entry) => isRecord(entry) && entry.id === turn.threadId);
+        let match;
+        if (typeof this.client.threadShell === "function") {
+          match = await this.client.threadShell(turn.threadId, { fresh: true, signal });
+        } else {
+          const snapshot = await this.client.shell({ signal });
+          match = (Array.isArray(snapshot?.threads) ? snapshot.threads : [])
+            .find((entry) => isRecord(entry) && entry.id === turn.threadId);
+        }
         return match ? sessionIsIdle(match) : null;
       } catch {
         return null;
@@ -1245,20 +1343,54 @@ export class LoopbackRuntimeAdapter {
       // private non-Bot threads never leak projectId or model-selection errors,
       // while valid in-scope idempotent replays still skip prepareTalkWorkspace.
       let scoped = await this.requireThreadInScope(input.threadId);
-      const isReplay = Boolean(input.messageId && Array.isArray(scoped.thread?.messages)
-        && scoped.thread.messages.some((entry) => entry?.id === input.messageId));
+      const replayRecord = input.messageId ? this.readDispatchedContinue(input.threadId, input.messageId) : null;
+      if (replayRecord && replayRecord.messageDigest !== digestMessage(input.message)) {
+        throw new Error("messageId was already used with different input");
+      }
+      let isReplay = Boolean(
+        replayRecord
+        || (input.messageId && Array.isArray(scoped.thread?.messages)
+          && scoped.thread.messages.some((entry) => entry?.id === input.messageId)),
+      );
+      if (replayRecord && !Array.isArray(scoped.thread?.messages)) {
+        // Synthesize the already-dispatched user message on the shell summary so
+        // continueImpl takes its exact idempotent replay branch without downloading
+        // multi-megabyte full thread history.
+        scoped = {
+          ...scoped,
+          thread: {
+            ...scoped.thread,
+            messages: [{ id: input.messageId, role: "user", text: input.message }],
+          },
+        };
+      }
       if (!isReplay && this.unresolvedWarmups.has(input.threadId)) {
         const settled = await this.resolveUnresolvedWarmup(input.threadId);
         if (!settled) {
           throw threadBusyError(UNRESOLVED_WARMUP_REFUSAL);
         }
-        scoped = await this.requireThreadInScope(input.threadId);
+        scoped = await this.requireThreadInScope(input.threadId, { fresh: true });
       }
       const effectiveInstanceId = input.instanceId ?? scoped.thread?.modelSelection?.instanceId ?? scoped.thread?.session?.providerInstanceId;
-      const moveFreshToWarmup = !isReplay && effectiveInstanceId === "antigravity"
+      let moveFreshToWarmup = !isReplay && effectiveInstanceId === "antigravity"
         && servers?.length > 0 && input.freshProviderContext === true;
       if (moveFreshToWarmup && threadHasActiveTurn(scoped.thread)) {
-        throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
+        // Cross-restart replay edge case: if scoped came from shell (no messages array)
+        // and caller supplied a messageId, verify once against full thread detail before
+        // refusing as busy so an idempotent retry of an existing message still succeeds.
+        if (scoped.fromShell && input.messageId) {
+          try {
+            const full = await this.readScopedThread(input.threadId, { preferShell: false });
+            if (Array.isArray(full.thread?.messages) && full.thread.messages.some((entry) => entry?.id === input.messageId)) {
+              scoped = full;
+              isReplay = true;
+              moveFreshToWarmup = false;
+            }
+          } catch { /* fail closed below */ }
+        }
+        if (moveFreshToWarmup) {
+          throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
+        }
       }
       const continueInput = moveFreshToWarmup
         ? (({ freshProviderContext: _ignored, ...rest }) => rest)(input)
@@ -1292,7 +1424,20 @@ export class LoopbackRuntimeAdapter {
           if (moveFreshToWarmup && busy) {
             throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
           }
-          if (moveFreshToWarmup || (!busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted }))) {
+          let cold = !busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted });
+          if (!moveFreshToWarmup && cold && !restarted && scoped.fromShell) {
+            // Shell summaries omit providerThreads; on the first Antigravity turn with
+            // connectors after a pairer restart, verify live providerThreads once before
+            // paying for a synthetic warm-up turn.
+            try {
+              const full = await this.readScopedThread(input.threadId, { preferShell: false });
+              scoped = full;
+              cold = !threadHasActiveTurn(scoped.thread) && this.isAntigravityCold(input.threadId, scoped.thread, { restarted });
+            } catch {
+              // Keep fail-closed cold = true if the full read fails.
+            }
+          }
+          if (moveFreshToWarmup || cold) {
             this.warmAntigravityThreads.delete(input.threadId);
             const warmupParams = {
               threadId: input.threadId,
@@ -1312,6 +1457,7 @@ export class LoopbackRuntimeAdapter {
             try {
               const warmupTurn = await this.continueImpl(this.client, warmupParams, {
                 prepareTalkWorkspace: async () => false,
+                prefetchedThread: scoped.thread,
                 prefetchedWorkspace: workspace,
               });
               ({ warmed, freshProof: warmupFreshProof } = await this.waitForAntigravityWarmup(
@@ -1338,6 +1484,14 @@ export class LoopbackRuntimeAdapter {
         prefetchedThread: scoped.thread,
         prefetchedWorkspace: scoped.workspace,
       });
+      if (!isReplay && isRecord(res) && typeof input.message === "string") {
+        this.recordDispatchedContinue(
+          input.threadId,
+          res.messageId ?? input.messageId,
+          input.message,
+          res.turnCommandId ?? input.turnCommandId,
+        );
+      }
       if (moveFreshToWarmup && warmupFreshProof && isRecord(res)) {
         this.recordFreshAntigravityWarmupReceipt(
           input.threadId,
@@ -1373,11 +1527,41 @@ export class LoopbackRuntimeAdapter {
     if (cachedWorkspace !== null) {
       return this.threadEventsImpl(this.client, input, { directory: this.threadEventsDirectory });
     }
-    const scoped = await this.readScopedThread(input.threadId);
+    const scoped = await this.readScopedThread(input.threadId, { preferShell: false });
     const options = isRecord(scoped.threadResponse?.thread)
       ? { directory: this.threadEventsDirectory, prefetchedResponse: scoped.threadResponse }
       : { directory: this.threadEventsDirectory };
     return this.threadEventsImpl(this.client, input, options);
+  }
+
+  async threadShell(params) {
+    const input = requireRecord(params, "thread-shell params");
+    const keys = Object.keys(input);
+    if (!Object.hasOwn(input, "threadId") || keys.some((key) => key !== "threadId" && key !== "fresh")) {
+      throw new Error("thread-shell requires threadId (optional fresh)");
+    }
+    if (Object.hasOwn(input, "fresh") && typeof input.fresh !== "boolean") {
+      throw new Error("thread-shell fresh must be a boolean");
+    }
+    const threadId = requireSafeId(input.threadId, "threadId");
+    const { thread } = await this.readScopedThread(threadId, { preferShell: true, fresh: input.fresh !== false });
+    const activeTurnId = typeof thread.session?.activeTurnId === "string" && SAFE_ID.test(thread.session.activeTurnId)
+      ? thread.session.activeTurnId
+      : null;
+    const providerInstanceId = typeof thread.session?.providerInstanceId === "string" && thread.session.providerInstanceId.length <= 128
+      ? thread.session.providerInstanceId
+      : null;
+    return {
+      threadId: thread.id,
+      projectId: typeof thread.projectId === "string" ? thread.projectId : null,
+      status: threadReportStatus(thread),
+      sessionStatus: typeof thread.session?.status === "string" ? thread.session.status : null,
+      sourceStatus: typeof thread.session?.sourceStatus === "string" ? thread.session.sourceStatus : null,
+      activeTurnId,
+      providerInstanceId,
+      runtimeMode: typeof thread.runtimeMode === "string" ? thread.runtimeMode : null,
+      updatedAt: canonicalIso(thread.updatedAt) ?? null,
+    };
   }
 
   requireHarnessWorkspaceInScope(workspaceDir) {
@@ -1619,6 +1803,46 @@ export class LoopbackRuntimeAdapter {
   }
 
   async _readTurnResult(input, keys, { includeProgress = false } = {}) {
+    const identityKey = freshWarmupReceiptKey(input.threadId, input.messageId, input.turnCommandId);
+    if (!includeProgress
+      && identityKey
+      && typeof this.client.threadShell === "function"
+      && typeof this.client.protocol === "function"
+      && typeof this.client.talkCapabilities === "function") {
+      const known = this.pendingTurnIdentities.get(identityKey);
+      if (known) {
+        if (this.client.turnResultSource === undefined) {
+          try { await this.client.talkCapabilities(); } catch { /* fall through */ }
+        }
+        if (this.client.turnResultSource === "native-v2" && await this.client.protocol() === V2_PROTOCOL) {
+          await this.requireCachedThreadInScope(input.threadId);
+          let shellThread = null;
+          try {
+            shellThread = await this.client.threadShell(input.threadId, { fresh: true });
+          } catch (error) {
+            if (error instanceof T3AuthError) throw error;
+            shellThread = null;
+          }
+          if (shellThread
+            && shellThread.session?.activeTurnId === known.turnId
+            && ["running", "starting"].includes(shellThread.session?.status)) {
+            return {
+              threadId: input.threadId,
+              messageId: input.messageId,
+              turnCommandId: input.turnCommandId,
+              turnId: known.turnId,
+              assistantMessageId: null,
+              instanceId: known.instanceId,
+              model: known.model,
+              effort: known.effort,
+              state: "pending",
+              outputText: null,
+            };
+          }
+          this.pendingTurnIdentities.delete(identityKey);
+        }
+      }
+    }
     const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
     const legacyBody = { threadId: input.threadId, messageId: input.messageId, turnCommandId: input.turnCommandId };
     const result = rawDetail !== null
@@ -1626,6 +1850,18 @@ export class LoopbackRuntimeAdapter {
       : (typeof this.client.turnResult === "function"
         ? await this.client.turnResult(legacyBody)
         : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: legacyBody }));
+    if (rawDetail !== null && identityKey) {
+      if (result?.state === "pending" && typeof result.turnId === "string" && result.turnId && result.deliveredAs !== "steer") {
+        this.rememberPendingTurnIdentity(identityKey, {
+          turnId: result.turnId,
+          instanceId: result.instanceId ?? null,
+          model: result.model ?? null,
+          effort: result.effort ?? null,
+        });
+      } else {
+        this.pendingTurnIdentities.delete(identityKey);
+      }
+    }
     requireRecord(result, "turn-result response");
     if (keys.some((key) => result[key] !== input[key])
       || !["pending", "succeeded", "failed", "cancelled"].includes(result.state)
@@ -1808,7 +2044,7 @@ export const REFUSAL_CODES_VERSION = "v1";
 const REFUSAL_CODE_METHODS = new Set(["originate", "continue"]);
 
 export class RemoteRpcShim {
-  constructor(runtime, { enableInterrupt = false, enableHarness = false, enableOriginateLookup = false, onRefusal = () => {} } = {}) {
+  constructor(runtime, { enableInterrupt = false, enableHarness = false, enableOriginateLookup = false, enableThreadShell = false, onRefusal = () => {} } = {}) {
     if (!runtime) throw new Error("Remote RPC shim requires a runtime");
     this.runtime = runtime;
     this.onRefusal = onRefusal;
@@ -1817,6 +2053,7 @@ export class RemoteRpcShim {
       ...(enableInterrupt === true ? ["interrupt"] : []),
       ...(enableHarness === true ? HARNESS_RPC_METHODS : []),
       ...(enableOriginateLookup === true ? [ORIGINATE_LOOKUP_RPC_METHOD] : []),
+      ...(enableThreadShell === true ? [THREAD_SHELL_RPC_METHOD] : []),
     ]);
   }
 
@@ -1843,6 +2080,7 @@ export class RemoteRpcShim {
         "harness-materialise": "harnessMaterialise",
         "harness-probe": "harnessProbe",
         "originate-lookup": "originateLookup",
+        "thread-shell": "threadShell",
       })[message.method] ?? message.method;
       if (typeof this.runtime[method] !== "function") throw new Error("Runtime method is unavailable");
       let result;
@@ -1935,6 +2173,7 @@ export class OutboundPairer {
     enableInterrupt = false,
     enableHarness = false,
     enableOriginateLookup = false,
+    enableThreadShell = false,
     WebSocketImpl = globalThis.WebSocket,
     pairStateFile = DEFAULT_PAIR_STATE_FILE,
     handshakeTimeoutMs = 15_000,
@@ -1962,7 +2201,7 @@ export class OutboundPairer {
     }
     reconnectDelayMs(0, { baseMs: reconnectBaseMs, capMs: reconnectCapMs, random: () => 0 });
     if (typeof random !== "function") throw new Error("Reconnect jitter source must be a function");
-    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, enableHarness, enableOriginateLookup, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
+    this.shim = new RemoteRpcShim(runtime, { enableInterrupt, enableHarness, enableOriginateLookup, enableThreadShell, onRefusal: (refusal) => this.emit({ event: "rpc.refused", ...refusal }) });
     this.runtime = runtime;
     this.WebSocketImpl = WebSocketImpl;
     this.pairStateFile = pairStateFile;

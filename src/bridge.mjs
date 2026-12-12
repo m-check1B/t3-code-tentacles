@@ -774,7 +774,16 @@ export async function startThread(client, { projectId, title, message, instanceI
 // shortcut: T3 has no conditional stop, so a turn the owner starts in the T3 window
 // between this read and the stop is cut; Bot Talks are not driven from T3's UI.
 async function restartIdleSession(client, threadId, turnCommandId) {
-  const session = (await waitForThread(client, threadId)).thread.session;
+  let session = null;
+  if (typeof client.threadShell === "function" && client.protocolVersion === V2_PROTOCOL) {
+    try {
+      const shellThread = await client.threadShell(threadId, { fresh: true });
+      if (shellThread) session = shellThread.session;
+    } catch { /* fall back to full thread read */ }
+  }
+  if (session === null) {
+    session = (await waitForThread(client, threadId)).thread.session;
+  }
   const status = session?.status ?? null;
   if (status === null || status === "stopped" || status === "error") return;
   // Never cut a running turn; refused at once so the relay hears it in time.
@@ -790,6 +799,31 @@ async function restartIdleSession(client, threadId, turnCommandId) {
 // after it. Each refusal has one fixed text and code, and the message was not
 // applied (a runtime-mode prerequisite sent before it may have been).
 const DELIVERY_INTENTS = Object.freeze(["auto", "steer", "queue"]);
+const SAFE_DELIVERY_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function shellDeliveryAck(shellThread, { deliveryIntent, previousActiveTurnId }) {
+  const rawActive = shellThread?.session?.activeTurnId;
+  const activeRunId = typeof rawActive === "string" && SAFE_DELIVERY_ID.test(rawActive) ? rawActive : null;
+  if (deliveryIntent === "steer") {
+    if (activeRunId && (previousActiveTurnId == null || activeRunId === previousActiveTurnId)) {
+      return { accepted: true, deliveredAs: "steer", turnId: activeRunId, activeRunId };
+    }
+    return { accepted: true, deliveredAs: "pending", turnId: null, activeRunId };
+  }
+  if (deliveryIntent === "queue") {
+    if (previousActiveTurnId != null && activeRunId === previousActiveTurnId) {
+      return { accepted: true, deliveredAs: "queue", turnId: null, activeRunId };
+    }
+    if (previousActiveTurnId == null && activeRunId != null) {
+      return { accepted: true, deliveredAs: "turn", turnId: activeRunId, activeRunId };
+    }
+    return { accepted: true, deliveredAs: "pending", turnId: null, activeRunId };
+  }
+  if (previousActiveTurnId == null && activeRunId != null) {
+    return { accepted: true, deliveredAs: "turn", turnId: activeRunId, activeRunId };
+  }
+  return { accepted: true, deliveredAs: "pending", turnId: null, activeRunId };
+}
 // T3 V2's fixed dispatchSteerIntoRun causes. Only a terminal run status has
 // finished; the rest are a run not (or no longer) ready to take a steer:
 // preparing, starting, waiting on an approval, stopping, or between attempts.
@@ -832,6 +866,7 @@ export async function continueThread(client, {
   const detail = prefetchedThread && prefetchedThread.id === threadId
     ? { thread: prefetchedThread }
     : await waitForThread(client, threadId);
+  const previousActiveTurnId = detail.thread?.session?.activeTurnId ?? null;
   const existingMessage = (detail.thread.messages || []).find((entry) => entry.id === messageId);
   if (existingMessage && existingMessage.text !== undefined && existingMessage.text !== message) throw new Error("messageId was already used with different input");
   if (!existingMessage) {
@@ -845,7 +880,9 @@ export async function continueThread(client, {
         : detail.thread.worktreePath;
       let resolvedProject = null;
       if (typeof workspace !== "string" || workspace === "") {
-        const snapshot = await readOrchestrationSnapshot(client);
+        const snapshot = typeof client.cachedShell === "function" && client.protocolVersion === V2_PROTOCOL
+          ? await client.cachedShell()
+          : await readOrchestrationSnapshot(client);
         resolvedProject = (Array.isArray(snapshot?.projects) ? snapshot.projects : []).find((entry) => entry?.id === detail.thread.projectId) || null;
         workspace = resolvedProject?.workspaceRoot;
       }
@@ -861,7 +898,9 @@ export async function continueThread(client, {
         try {
           let project = resolvedProject;
           if (!project && detail.thread.projectId) {
-            const snapshot = await readOrchestrationSnapshot(client);
+            const snapshot = typeof client.cachedShell === "function" && client.protocolVersion === V2_PROTOCOL
+              ? await client.cachedShell()
+              : await readOrchestrationSnapshot(client);
             project = (Array.isArray(snapshot?.projects) ? snapshot.projects : []).find((entry) => entry?.id === detail.thread.projectId) || null;
           }
           if (project) await upgradeOpaqueProjectTitle(client, project, desiredProjectTitle);
@@ -870,8 +909,9 @@ export async function continueThread(client, {
         }
       }
     }
+    let dispatchResult;
     try {
-      await client.dispatch({
+      dispatchResult = await client.dispatch({
         type: "thread.turn.start",
         commandId: turnCommandId,
         threadId,
@@ -896,7 +936,11 @@ export async function continueThread(client, {
       }
       throw error;
     }
-    await waitForMessage(client, threadId, messageId);
+    // T3 V2 orchestration.dispatchCommand commits the message synchronously before returning { sequence, protocol: 2 };
+    // skipping waitForMessage avoids downloading multi-megabyte full thread history on every continue.
+    if (dispatchResult?.protocol !== V2_PROTOCOL) {
+      await waitForMessage(client, threadId, messageId);
+    }
   }
   const result = { threadId, projectId: detail.thread.projectId, messageId, turnCommandId };
   // Callers that name an intent get an ack: was it a new turn, queued, or steered into a run.
@@ -905,7 +949,17 @@ export async function continueThread(client, {
   let delivery = unplaced;
   // The message is in T3 already; a failed ack read must not fail the continue.
   if (nativeV2) {
-    try { delivery = nativeDeliveryAck(await client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`), { threadId, messageId }); } catch { delivery = unplaced; }
+    try {
+      let shellThread = null;
+      if (typeof client.threadShell === "function") {
+        try { shellThread = await client.threadShell(threadId, { fresh: true }); } catch { shellThread = null; }
+      }
+      if (shellThread) {
+        delivery = shellDeliveryAck(shellThread, { deliveryIntent, previousActiveTurnId });
+      } else {
+        delivery = nativeDeliveryAck(await client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`), { threadId, messageId });
+      }
+    } catch { delivery = unplaced; }
   }
   return { ...result, delivery: { requested: deliveryIntent, ...delivery } };
 }

@@ -6,8 +6,33 @@ import { archivedShellToV1, classifySteerRejectionExit, isUnknownTagError, isUnk
 
 export const TURN_RESULT_PATH = "/api/orchestration/turn-result";
 const MAX_FRESH_PROVIDERS = 32;
+const DEFAULT_SHELL_CACHE_TTL_MS = 1_500;
+const MAX_PENDING_TURN_IDENTITIES = 256;
 
 const isPlainRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
+function pendingTurnIdentityKey(tuple) {
+  if (!isPlainRecord(tuple)) return null;
+  if (typeof tuple.threadId !== "string" || !tuple.threadId
+    || typeof tuple.messageId !== "string" || !tuple.messageId
+    || typeof tuple.turnCommandId !== "string" || !tuple.turnCommandId) {
+    return null;
+  }
+  return `${tuple.threadId}\0${tuple.messageId}\0${tuple.turnCommandId}`;
+}
 
 export function requireFullThreadId(threadId) {
   if (typeof threadId !== "string" || threadId.length !== 36 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
@@ -93,6 +118,9 @@ export class T3Client {
     orchestrationProtocol = process.env.T3_ORCHESTRATION_PROTOCOL || "auto",
     // Optional 401 recovery hook (t3-auth.mjs createAutoReauth); runs at most once per client.
     reauth = null,
+    // Short-TTL single-flight cache for lightweight /api/orchestration/shell reads.
+    shellCacheTtlMs = DEFAULT_SHELL_CACHE_TTL_MS,
+    now = Date.now,
   } = {}) {
     this.baseUrl = requireLoopbackUrl(baseUrl, "T3_URL");
     this.tokenFile = token === undefined ? tokenFile : null;
@@ -105,6 +133,12 @@ export class T3Client {
     this.responseMaxBytes = responseMaxBytes;
     this.reauth = reauth;
     this.reauthAttempt = null;
+    this.shellCacheTtlMs = Number.isFinite(shellCacheTtlMs) && shellCacheTtlMs >= 0 ? shellCacheTtlMs : DEFAULT_SHELL_CACHE_TTL_MS;
+    this.now = typeof now === "function" ? now : Date.now;
+    this.shellCache = null;
+    this.shellInFlight = null;
+    this.shellCacheEpoch = 0;
+    this.pendingTurnIdentities = new Map();
     if (!["auto", "1", "2", 1, 2].includes(orchestrationProtocol)) {
       throw new Error("T3_ORCHESTRATION_PROTOCOL must be auto, 1 or 2");
     }
@@ -221,6 +255,49 @@ export class T3Client {
     return this.request("/api/orchestration/shell", options);
   }
 
+  invalidateShellCache() {
+    this.shellCacheEpoch += 1;
+    this.shellCache = null;
+    this.shellInFlight = null;
+  }
+
+  async cachedShell({ fresh = false, signal } = {}) {
+    signal?.throwIfAborted?.();
+    if (!fresh && this.shellCache && this.shellCache.expiresAt > this.now()) {
+      return this.shellCache.snapshot;
+    }
+    if (!fresh && this.shellInFlight && this.shellInFlight.epoch === this.shellCacheEpoch) {
+      return awaitWithSignal(this.shellInFlight.promise, signal);
+    }
+    const epoch = this.shellCacheEpoch;
+    const store = (snapshot) => {
+      if (epoch === this.shellCacheEpoch && this.shellCacheTtlMs > 0 && isPlainRecord(snapshot)) {
+        this.shellCache = { snapshot, expiresAt: this.now() + this.shellCacheTtlMs };
+      }
+      return snapshot;
+    };
+    if (fresh) {
+      return store(await this.shell({ signal }));
+    }
+    const pending = Promise.resolve()
+      .then(() => this.shell())
+      .then(store)
+      .finally(() => {
+        if (this.shellInFlight?.promise === pending) {
+          this.shellInFlight = null;
+        }
+      });
+    this.shellInFlight = { epoch, promise: pending };
+    return awaitWithSignal(pending, signal);
+  }
+
+  async threadShell(threadId, { fresh = false, signal } = {}) {
+    if (typeof threadId !== "string" || threadId === "") return null;
+    const snapshot = await this.cachedShell({ fresh, signal });
+    const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
+    return threads.find((entry) => isPlainRecord(entry) && entry.id === threadId) ?? null;
+  }
+
   // Shell snapshot of archived threads. Unlike the active shell, this lives
   // behind the WebSocket RPC surface (orchestration.getArchivedShellSnapshot).
   async archivedShell(options) {
@@ -257,23 +334,63 @@ export class T3Client {
       await requireFreshProviderContext(this, { freshProviderContext: true, instanceId: command.modelSelection?.instanceId });
     }
     if (await this.protocol() !== V2_PROTOCOL) {
-      return this.request("/api/orchestration/dispatch", { method: "POST", body: command });
+      const response = await this.request("/api/orchestration/dispatch", { method: "POST", body: command });
+      this.invalidateShellCache();
+      return response;
     }
-    const steps = await translateCommand(command, {
-      readProjection: async (threadId) => (await this.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`)).projection,
-    });
+    const readProjection = async (threadId) => {
+      // thread.turn.interrupt without turnId only needs the active non-queued run id,
+      // which /api/orchestration/shell already exposes without downloading full thread history.
+      // thread.session.stop validates runs, turnItems, subagents, providerThreads and
+      // runtimeRequests, so it keeps the full thread projection read.
+      if (command.type === "thread.turn.interrupt") {
+        let shellThread = null;
+        try {
+          shellThread = await this.threadShell(threadId, { fresh: true });
+        } catch (error) {
+          if (error instanceof T3AuthError) throw error;
+          shellThread = null;
+        }
+        if (shellThread) {
+          const sourceStatus = shellThread.session?.sourceStatus;
+          const activeTurnId = shellThread.session?.activeTurnId;
+          const activeWithoutId = ["preparing", "starting", "running", "waiting"].includes(sourceStatus) && !activeTurnId;
+          if (!activeWithoutId) {
+            return {
+              thread: shellThread,
+              runs: activeTurnId && typeof sourceStatus === "string"
+                ? [{ id: activeTurnId, ordinal: 1, status: sourceStatus }]
+                : [],
+            };
+          }
+        }
+      }
+      return (await this.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`)).projection;
+    };
+    const steps = await translateCommand(command, { readProjection });
     let result = { sequence: 0, protocol: V2_PROTOCOL, noop: steps.length === 0 };
     for (const step of steps) {
       const beforeSend = step.payload.type === "message.dispatch" && command.runtimeMode !== undefined
         ? async () => {
-          const detail = await this.request(`/api/orchestration/threads/${encodeURIComponent(command.threadId)}`);
-          if (detail?.projection?.thread?.id !== command.threadId
-            || detail.projection.thread.runtimeMode !== command.runtimeMode) {
+          let thread = null;
+          try {
+            thread = await this.threadShell(command.threadId, { fresh: true });
+          } catch (error) {
+            if (error instanceof T3AuthError) throw error;
+            thread = null;
+          }
+          if (!thread) {
+            const detail = await this.request(`/api/orchestration/threads/${encodeURIComponent(command.threadId)}`);
+            thread = detail?.projection?.thread ?? null;
+          }
+          if (thread?.id !== command.threadId
+            || thread.runtimeMode !== command.runtimeMode) {
             throw new T3V2UnsupportedError("T3 V2 message refused: runtime mode prerequisite changed or is unproven");
           }
         }
         : undefined;
       const value = await this.sendStep(step, { beforeSend });
+      this.invalidateShellCache();
       result = { ...(isPlainRecord(value) && typeof value.sequence === "number" ? { sequence: value.sequence } : { sequence: result.sequence }), protocol: V2_PROTOCOL };
     }
     return result;
@@ -341,6 +458,17 @@ export class T3Client {
     };
   }
 
+  rememberPendingTurnIdentity(key, identity) {
+    if (!key) return;
+    if (this.pendingTurnIdentities.has(key)) this.pendingTurnIdentities.delete(key);
+    this.pendingTurnIdentities.set(key, identity);
+    while (this.pendingTurnIdentities.size > MAX_PENDING_TURN_IDENTITIES) {
+      const oldestKey = this.pendingTurnIdentities.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingTurnIdentities.delete(oldestKey);
+    }
+  }
+
   // Exact turn result for { threadId, messageId, turnCommandId }.
   async turnResult(tuple, { signal } = {}) {
     if (this.turnResultSource === undefined) {
@@ -348,8 +476,49 @@ export class T3Client {
     }
     if (this.turnResultSource !== "native-v2") return this.request(TURN_RESULT_PATH, { method: "POST", body: tuple, signal });
     requireFullThreadId(tuple?.threadId);
+    const key = pendingTurnIdentityKey(tuple);
+    const known = key ? this.pendingTurnIdentities.get(key) : null;
+    if (known) {
+      let shellThread = null;
+      try {
+        shellThread = await this.threadShell(tuple.threadId, { fresh: true, signal });
+      } catch (error) {
+        if (error instanceof T3AuthError) throw error;
+        shellThread = null;
+      }
+      if (shellThread
+        && shellThread.session?.activeTurnId === known.turnId
+        && ["running", "starting"].includes(shellThread.session?.status)) {
+        return {
+          threadId: tuple.threadId,
+          messageId: tuple.messageId,
+          turnCommandId: tuple.turnCommandId,
+          turnId: known.turnId,
+          assistantMessageId: null,
+          instanceId: known.instanceId,
+          model: known.model,
+          effort: known.effort,
+          state: "pending",
+          outputText: null,
+        };
+      }
+      this.pendingTurnIdentities.delete(key);
+    }
     const detail = await this.request(`/api/orchestration/threads/${encodeURIComponent(tuple.threadId)}`, { signal });
-    return nativeTurnResult(detail, tuple);
+    const result = nativeTurnResult(detail, tuple);
+    if (key) {
+      if (result.state === "pending" && typeof result.turnId === "string" && result.turnId && result.deliveredAs !== "steer") {
+        this.rememberPendingTurnIdentity(key, {
+          turnId: result.turnId,
+          instanceId: result.instanceId,
+          model: result.model,
+          effort: result.effort,
+        });
+      } else {
+        this.pendingTurnIdentities.delete(key);
+      }
+    }
+    return result;
   }
 
   async rpc(tag, payload = {}, { timeoutMs = 15_000, beforeSend, signal } = {}) {
