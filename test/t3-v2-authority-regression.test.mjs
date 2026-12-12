@@ -20,8 +20,12 @@ test('A10 mode change after fresh HTTP snapshot must prevent message acceptance 
   close(){closed++;}
  }
  const c=new T3Client({token:'synthetic',orchestrationProtocol:2,WebSocketImpl:Socket,fetchImpl:async url=>{
-  if(new URL(url).pathname.includes('websocket-ticket'))return json({ticket:'synthetic'});
-  readCount++;const snapshot=json({projection:{thread:{...thread,runtimeMode:mode}}});
+  const pathname=new URL(url).pathname;
+  if(pathname.includes('websocket-ticket'))return json({ticket:'synthetic'});
+  readCount++;
+  const snapshot=pathname==='/api/orchestration/shell'
+    ? json({schemaVersion:2,snapshotSequence:1,projects:[],threads:[{...thread,status:'idle',runtimeMode:mode}]})
+    : json({projection:{thread:{...thread,runtimeMode:mode}}});
   // The GET response describes a real full-access state. Another accepted mode
   // command arrives after that read, before the separate message acceptance.
   queueMicrotask(()=>{mode='approval-required';});return snapshot;

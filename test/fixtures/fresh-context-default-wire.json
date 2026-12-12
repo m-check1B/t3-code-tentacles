@@ -205,6 +205,10 @@
           }
         },
         {
+          "pathname": "/api/orchestration/shell",
+          "method": "GET"
+        },
+        {
           "pathname": "/api/orchestration/threads/12345678-1111-4111-8111-111111111111",
           "method": "GET"
         },
@@ -242,11 +246,11 @@
           "method": "GET"
         },
         {
-          "pathname": "/api/orchestration/threads/12345678-1111-4111-8111-111111111111",
+          "pathname": "/api/orchestration/shell",
           "method": "GET"
         },
         {
-          "pathname": "/api/orchestration/shell",
+          "pathname": "/api/orchestration/threads/12345678-1111-4111-8111-111111111111",
           "method": "GET"
         },
         {
@@ -257,6 +261,10 @@
             "threadId": "12345678-1111-4111-8111-111111111111",
             "runtimeMode": "full-access"
           }
+        },
+        {
+          "pathname": "/api/orchestration/shell",
+          "method": "GET"
         },
         {
           "pathname": "/api/orchestration/threads/12345678-1111-4111-8111-111111111111",
@@ -289,10 +297,6 @@
               "type": "start_immediately"
             }
           }
-        },
-        {
-          "pathname": "/api/orchestration/threads/12345678-1111-4111-8111-111111111111",
-          "method": "GET"
         },
         {
           "pathname": "/api/orchestration/turn-result",

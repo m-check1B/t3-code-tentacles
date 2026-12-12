@@ -84,7 +84,7 @@ test("V2 dispatch sends each translated step over RPC and sends the protocol hea
   const seen = [];
   const client = new T3Client({ baseUrl: "http://127.0.0.1:3773", token: "synthetic", orchestrationProtocol: 2, fetchImpl: async (url, init) => {
     seen.push([new URL(url).pathname, init.headers["x-t3-orchestration-protocol"]]);
-    return json(new URL(url).pathname.includes("/threads/") ? {projection:{thread:{id:"t",runtimeMode:"full-access"}}} : { schemaVersion: 2, snapshotSequence: 0, projects: [], threads: [] });
+    return json(new URL(url).pathname.includes("/threads/") ? {projection:{thread:{id:"t",runtimeMode:"full-access"}}} : { schemaVersion: 2, snapshotSequence: 0, projects: [], threads: [{ id: "t", status: "idle", runtimeMode: "full-access" }] });
   } });
   const rpcs = [];
   client.rpc = async (method, payload, { beforeSend } = {}) => { if (beforeSend) await beforeSend(); rpcs.push([method, payload.type]); return { sequence: rpcs.length }; };
@@ -92,7 +92,7 @@ test("V2 dispatch sends each translated step over RPC and sends the protocol hea
   assert.deepEqual(rpcs, [["orchestration.dispatchCommand", "thread.runtime-mode.set"], ["orchestration.dispatchMessageWithMode", "message.dispatch"]]);
   assert.deepEqual(result, { sequence: 2, protocol: 2 });
   await client.snapshot();
-  assert.deepEqual(seen, [["/api/orchestration/threads/t", "2"], ["/api/orchestration/shell", "2"]]);
+  assert.deepEqual(seen, [["/api/orchestration/shell", "2"], ["/api/orchestration/shell", "2"]]);
 });
 
 test("session stop interrupts the active run and holds the queue; idle threads read as stopped", async () => {
