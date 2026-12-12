@@ -88,6 +88,8 @@ const BY_TEXT = new Map([
   ["Bridge state is busy; retry originate after the active watcher operation completes", "try_again"],
   ["Antigravity session warm-up timed out", "try_again"],
   ["Antigravity session warm-up cancelled", "try_again"],
+  ["Thread already has an active turn; wait for it to finish or stop it before starting a fresh turn", "talk.still_answering"],
+  ["Previous Antigravity session warm-up is still active; wait for it to finish or stop it before starting another turn", "talk.still_answering"],
   [STEER_UNSUPPORTED, "talk.steer_unsupported"],
   [TURN_ALREADY_FINISHED, "talk.turn_already_finished"],
   [STEER_NOT_READY, "talk.steer_not_ready"],

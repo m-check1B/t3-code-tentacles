@@ -107,6 +107,7 @@ export class TurnInterrupter {
     dispatch,
     withThreadLock,
     assertThreadInScope = null,
+    isQueuedRun = null,
     startWaitMs = 4_000,
     terminalWaitMs = 14_000,
     // Whole-request bound, including the per-thread lock wait. It must stay
@@ -120,6 +121,7 @@ export class TurnInterrupter {
     this.dispatch = dispatch;
     this.withThreadLock = withThreadLock;
     this.assertThreadInScope = assertThreadInScope;
+    this.isQueuedRun = isQueuedRun;
     this.startWaitMs = startWaitMs;
     this.terminalWaitMs = terminalWaitMs;
     this.totalBudgetMs = totalBudgetMs;
@@ -214,7 +216,21 @@ export class TurnInterrupter {
     const thread = detail?.thread ?? null;
     const session = thread?.session ?? null;
     if (!thread || thread.id !== input.threadId) return interruptEnvelope(input, "target_mismatch");
-    if (!session || !ACTIVE_SESSION_STATES.has(session.status) || session.activeTurnId !== result.turnId) {
+    const ownsActiveTurn = Boolean(session && ACTIVE_SESSION_STATES.has(session.status) && session.activeTurnId === result.turnId);
+    let isQueuedTarget = false;
+    if (!ownsActiveTurn) {
+      if (result.deliveredAs === "queue") {
+        isQueuedTarget = true;
+      } else if (Array.isArray(thread.queuedRunIds) && thread.queuedRunIds.includes(result.turnId)) {
+        isQueuedTarget = true;
+      } else if (Array.isArray(thread.runs)
+        && thread.runs.some((run) => run !== null && typeof run === "object" && run.id === result.turnId && run.status === "queued")) {
+        isQueuedTarget = true;
+      } else if (typeof this.isQueuedRun === "function") {
+        isQueuedTarget = Boolean(await withinBudget(deadlineMs, () => this.isQueuedRun(input.threadId, result.turnId, detail)));
+      }
+    }
+    if (!ownsActiveTurn && !isQueuedTarget) {
       // Natural completion may be settling; prefer its exact outcome.
       const settled = await this.pollUntil(input, until(this.terminalWaitMs), (current) => TERMINAL_STATES.has(current.state), deadlineMs);
       if (settled && TERMINAL_STATES.has(settled.state)) return interruptEnvelope(input, "already_terminal", settled.state);
