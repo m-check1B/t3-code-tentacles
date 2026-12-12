@@ -20,7 +20,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { continueThread, doctor, labVersion, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
 import { requireFreshFlags, requireFreshProviderContext } from "./fresh-provider-context.mjs";
 import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus } from "./orchestrate.mjs";
-import { classifyFailure } from "./failure-codes.mjs";
+import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId } from "./t3-client.mjs";
@@ -55,6 +55,21 @@ const MAX_TIMER_MS = 2_147_483_647;
 const MAX_FRESH_WARMUP_RECEIPTS = 256;
 const MAX_FRESH_WARMUP_RECEIPTS_BYTES = 256 * 1024;
 const MAX_SCOPED_THREAD_WORKSPACES = 2048;
+const MAX_UNRESOLVED_WARMUPS = 256;
+const FRESH_TURN_BUSY_REFUSAL = "Thread already has an active turn; wait for it to finish or stop it before starting a fresh turn";
+const UNRESOLVED_WARMUP_REFUSAL = "Previous Antigravity session warm-up is still active; wait for it to finish or stop it before starting another turn";
+
+function threadHasActiveTurn(thread) {
+  const session = thread?.session;
+  if (!isRecord(session)) return false;
+  return session.activeTurnId != null || ["starting", "running"].includes(session.status);
+}
+
+function threadBusyError(message) {
+  const error = new Error(message);
+  error.failure = failure("session_busy");
+  return error;
+}
 
 export function defaultFreshWarmupReceiptsFile(home = os.homedir()) {
   return path.join(home, ".tentacles", "fresh-antigravity-warmup-receipts.json");
@@ -516,6 +531,10 @@ export class LoopbackRuntimeAdapter {
     this.warmAntigravityThreads = new Set();
     // Active warm-up AbortControllers per threadId so user Stop cancels warm-up cleanly.
     this.activeWarmups = new Map();
+    // Bounded FIFO map of threadId -> { threadId, messageId, turnCommandId } for timed-out
+    // warm-ups whose interrupt did not confirm terminal; resolved under withThreadLock before
+    // the next continue() on that thread.
+    this.unresolvedWarmups = new Map();
     // Bounded FIFO map of verified T3 fresh-context receipts from synthetic Antigravity
     // warm-up turns, keyed by `${threadId}\0${messageId}\0${turnCommandId}` of the real turn.
     this.freshAntigravityWarmupReceipts = new Map();
@@ -526,6 +545,7 @@ export class LoopbackRuntimeAdapter {
       dispatch: (command) => this.client.dispatch(command),
       withThreadLock: this.withThreadLock,
       assertThreadInScope: (threadId) => this.requireCachedThreadInScope(threadId),
+      isQueuedRun: (threadId, turnId, detail) => this.isQueuedRunOnThread(threadId, turnId, detail),
       ...interruptOptions,
     });
   }
@@ -688,12 +708,79 @@ export class LoopbackRuntimeAdapter {
     return remoteSeatsProjection({ ...observed, threads: allowedThreads, activeTurns: allowedActiveTurns });
   }
 
+  async isQueuedRunOnThread(threadId, turnId, detail = null) {
+    if (typeof threadId !== "string" || !threadId || typeof turnId !== "string" || !turnId) return false;
+    if (Array.isArray(detail?.thread?.queuedRunIds)) {
+      return detail.thread.queuedRunIds.includes(turnId);
+    }
+    if (typeof this.client.request === "function"
+      && typeof this.client.protocol === "function"
+      && typeof this.client.talkCapabilities === "function") {
+      if (this.client.turnResultSource === undefined) {
+        try { await this.client.talkCapabilities(); } catch { /* ignore */ }
+      }
+      if (this.client.turnResultSource === "native-v2" && await this.client.protocol() === V2_PROTOCOL) {
+        requireFullThreadId(threadId);
+        const raw = await this.client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`);
+        const runs = Array.isArray(raw?.projection?.runs) ? raw.projection.runs : [];
+        return runs.some((run) => isRecord(run) && run.id === turnId && run.status === "queued");
+      }
+    }
+    return false;
+  }
+
+  recordUnresolvedWarmup(tuple) {
+    if (!isRecord(tuple)
+      || typeof tuple.threadId !== "string" || !tuple.threadId
+      || typeof tuple.messageId !== "string" || !tuple.messageId
+      || typeof tuple.turnCommandId !== "string" || !tuple.turnCommandId) {
+      return;
+    }
+    if (this.unresolvedWarmups.has(tuple.threadId)) {
+      this.unresolvedWarmups.delete(tuple.threadId);
+    }
+    this.unresolvedWarmups.set(tuple.threadId, Object.freeze({
+      threadId: tuple.threadId,
+      messageId: tuple.messageId,
+      turnCommandId: tuple.turnCommandId,
+    }));
+    while (this.unresolvedWarmups.size > MAX_UNRESOLVED_WARMUPS) {
+      const oldestKey = this.unresolvedWarmups.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.unresolvedWarmups.delete(oldestKey);
+    }
+  }
+
+  async resolveUnresolvedWarmup(threadId) {
+    const pending = this.unresolvedWarmups.get(threadId);
+    if (!pending) return true;
+    const budgetMs = Math.min(4_000, this.interrupter.totalBudgetMs);
+    let res = null;
+    try {
+      res = await this.interrupter.interruptLockFree({
+        requestId: `antigravity-warmup-cleanup:${randomUUID()}`,
+        threadId: pending.threadId,
+        messageId: pending.messageId,
+        turnCommandId: pending.turnCommandId,
+        reason: "user_stop",
+      }, { totalBudgetMs: budgetMs });
+    } catch {
+      res = null;
+    }
+    if (res?.status === "cancelled" || res?.status === "already_terminal") {
+      if (this.unresolvedWarmups.get(threadId) === pending) {
+        this.unresolvedWarmups.delete(threadId);
+      }
+      return true;
+    }
+    return false;
+  }
+
   isAntigravityCold(threadId, thread = null, { restarted = false } = {}) {
     if (restarted || typeof threadId !== "string" || !threadId) {
       if (typeof threadId === "string" && threadId) this.warmAntigravityThreads.delete(threadId);
       return true;
     }
-    if (!this.warmAntigravityThreads.has(threadId)) return true;
     // Fail closed: require positive confirmation that a live Antigravity session exists.
     if (!isRecord(thread) || !isRecord(thread.session)) {
       this.warmAntigravityThreads.delete(threadId);
@@ -706,6 +793,7 @@ export class LoopbackRuntimeAdapter {
       return true;
     }
     // T3 V2 maps idle completed runs to session.status === "stopped", so check live providerThreads / providerThreadStatus.
+    // Across Desktop/pairer restarts, trust positive V2 confirmation of a live antigravity providerThread when not restarted.
     const isV2 = thread.orchestrationProtocol === 2
       || Array.isArray(thread.providerThreads)
       || typeof session.providerThreadStatus === "string";
@@ -715,11 +803,15 @@ export class LoopbackRuntimeAdapter {
           && (!entry.providerInstanceId || entry.providerInstanceId === "antigravity")
           && (entry.status === "idle" || entry.status === "active"))
         : (session.providerThreadStatus === "idle" || session.providerThreadStatus === "active");
-      if (liveV2) return false;
+      if (liveV2) {
+        this.warmAntigravityThreads.add(threadId);
+        return false;
+      }
       this.warmAntigravityThreads.delete(threadId);
       return true;
     }
-    // T3 V1 strict allowlist of live session states.
+    // T3 V1 has no live providerThreads signal: require prior in-process warm-up plus live session state.
+    if (!this.warmAntigravityThreads.has(threadId)) return true;
     if (["ready", "idle", "running"].includes(session.status)) return false;
     this.warmAntigravityThreads.delete(threadId);
     return true;
@@ -940,6 +1032,14 @@ export class LoopbackRuntimeAdapter {
     }
 
     const interruptRes = await interruptWarmup();
+    const warmupSettled = interruptRes?.status === "cancelled" || interruptRes?.status === "already_terminal";
+    if (!warmupSettled && hasTuple) {
+      this.recordUnresolvedWarmup({
+        threadId: turn.threadId,
+        messageId: turn.messageId,
+        turnCommandId: turn.turnCommandId,
+      });
+    }
     if (signal?.aborted) throw new Error("Antigravity session warm-up cancelled");
     // If a cold antigravity acp warm-up completed right at the deadline so interrupt
     // observed already_terminal/succeeded, verify and reuse it instead of dropping the
@@ -1144,12 +1244,22 @@ export class LoopbackRuntimeAdapter {
       // (before idempotent existingMessage check and retainedSelectionPin) so
       // private non-Bot threads never leak projectId or model-selection errors,
       // while valid in-scope idempotent replays still skip prepareTalkWorkspace.
-      const scoped = await this.requireThreadInScope(input.threadId);
-      const effectiveInstanceId = input.instanceId ?? scoped.thread?.modelSelection?.instanceId ?? scoped.thread?.session?.providerInstanceId;
+      let scoped = await this.requireThreadInScope(input.threadId);
       const isReplay = Boolean(input.messageId && Array.isArray(scoped.thread?.messages)
         && scoped.thread.messages.some((entry) => entry?.id === input.messageId));
+      if (!isReplay && this.unresolvedWarmups.has(input.threadId)) {
+        const settled = await this.resolveUnresolvedWarmup(input.threadId);
+        if (!settled) {
+          throw threadBusyError(UNRESOLVED_WARMUP_REFUSAL);
+        }
+        scoped = await this.requireThreadInScope(input.threadId);
+      }
+      const effectiveInstanceId = input.instanceId ?? scoped.thread?.modelSelection?.instanceId ?? scoped.thread?.session?.providerInstanceId;
       const moveFreshToWarmup = !isReplay && effectiveInstanceId === "antigravity"
         && servers?.length > 0 && input.freshProviderContext === true;
+      if (moveFreshToWarmup && threadHasActiveTurn(scoped.thread)) {
+        throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
+      }
       const continueInput = moveFreshToWarmup
         ? (({ freshProviderContext: _ignored, ...rest }) => rest)(input)
         : input;
@@ -1176,11 +1286,12 @@ export class LoopbackRuntimeAdapter {
             }
             return written;
           }
-          // A thread with an active turn has a live session, so it is not cold; a
-          // warm-up sent now would join or queue behind that turn and could time
-          // out under the thread lock. A fresh-context warm-up still runs: T3
-          // always queues a fresh turn as a run of its own.
-          const busy = ["starting", "running"].includes(scoped.thread?.session?.status);
+          // Never queue a synthetic warm-up onto a busy thread: a running turn owns
+          // the session (steers don't set freshProviderContext so moveFreshToWarmup is false).
+          const busy = threadHasActiveTurn(scoped.thread);
+          if (moveFreshToWarmup && busy) {
+            throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
+          }
           if (moveFreshToWarmup || (!busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted }))) {
             this.warmAntigravityThreads.delete(input.threadId);
             const warmupParams = {

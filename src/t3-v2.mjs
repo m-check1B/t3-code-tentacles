@@ -477,7 +477,12 @@ export function threadDetailToV1(detail, threadId) {
   const runs = validatedRuns(projection);
   validateBackgroundWork(projection);
   const latest = runs.at(-1);
-  const active = runs.filter((run) => ACTIVE_RUN.has(run.status) && !(run.status === "queued" && run.queueHeld === true)).at(-1);
+  const runningActive = runs.filter((run) => ACTIVE_RUN.has(run.status) && run.status !== "queued").at(-1);
+  const queuedActive = runs.filter((run) => run.status === "queued" && run.queueHeld !== true).at(-1);
+  const active = runningActive ?? queuedActive;
+  const queuedRunIds = runs
+    .filter((run) => run.status === "queued" && typeof run.id === "string" && run.id !== "")
+    .map((run) => run.id);
   const failure = latest?.status === "failed"
     ? (projection.turnItems ?? []).filter((item) => item.runId === latest.id && item.type === "error").at(-1)
     : undefined;
@@ -512,6 +517,7 @@ export function threadDetailToV1(detail, threadId) {
         providerThreadStatus,
       },
       providerThreads,
+      queuedRunIds,
       orchestrationProtocol: V2_PROTOCOL,
       lifecycleWorkPending: hasPendingWork(projection, runs),
       messages,

@@ -2011,6 +2011,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
   // instead of dropping the user message and leaving an orphaned session reset.
   const lateSent = [];
   let lateDone = false;
+  let lateWarmupLive = false;
   const lateAdapter = new LoopbackRuntimeAdapter({
     client: {
       talkCapabilities: async () => ({
@@ -2023,7 +2024,11 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
           id,
           worktreePath: workspace,
           modelSelection: { instanceId: "antigravity", model: antigravity.model },
-          session: { status: lateDone ? "idle" : "running", activeTurnId: lateDone ? null : "turn-late-warm", providerInstanceId: "antigravity" },
+          session: {
+            status: lateWarmupLive && !lateDone ? "running" : "idle",
+            activeTurnId: lateWarmupLive && !lateDone ? "turn-late-warm" : null,
+            providerInstanceId: "antigravity",
+          },
           messages: [],
         },
       }),
@@ -2054,6 +2059,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
         await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
       }
       lateSent.push(params.message);
+      if (params.message === ANTIGRAVITY_WARMUP_PROMPT) lateWarmupLive = true;
       return { threadId: params.threadId, projectId: "proj-1", messageId: params.messageId ?? "m-late", turnCommandId: params.turnCommandId ?? "c-late" };
     },
   });
@@ -2908,4 +2914,287 @@ test("KRA-11298: Antigravity fresh warmup receipts survive mid-turn pairer resta
   assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevText: "Not a warmup prompt" }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
   assert.equal(nativeWarmupFreshProof(makeV2Detail({ prevOverrides: { providerInstanceId: "codex" } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
   assert.equal(nativeWarmupFreshProof(makeV2Detail({ targetOverrides: { providerInstanceId: "codex" } }), { threadId, messageId: "m-real", warmupPrompt: ANTIGRAVITY_WARMUP_PROMPT }), null);
+});
+
+test("Wave 2: fresh Antigravity turn on a busy thread refuses immediately without queuing a warm-up; steer still passes", async (t) => {
+  const { classifyFailure } = await import("../src/failure-codes.mjs");
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-busy-fresh-")));
+  fs.chmodSync(home, 0o700);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest(), "agents", scope.agentId);
+
+  let sessionState = { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-active" };
+  const dispatched = [];
+  const adapter = new LoopbackRuntimeAdapter({
+    client: {
+      getSettings: async () => ({}),
+      talkCapabilities: async () => ({
+        talkTurnResult: "v1",
+        talkFreshProviderContext: "v1",
+        talkFreshProviderContextProviders: ["antigravity"],
+      }),
+      request: async () => ({
+        talkTurnResult: "v1",
+        talkFreshProviderContext: "v1",
+        talkFreshProviderContextProviders: ["antigravity"],
+      }),
+      thread: async (id) => ({
+        thread: {
+          id,
+          projectId: "proj-1",
+          worktreePath: workspace,
+          modelSelection: { instanceId: "antigravity", model: antigravity.model },
+          session: sessionState,
+          messages: [{ id: "m-existing", role: "user", text: "prior turn" }],
+        },
+      }),
+      dispatch: async () => ({ sequence: 1 }),
+    },
+    workspaceHome: home,
+    antigravityWarmupTimeoutMs: 200,
+    antigravityWarmupPollMs: 10,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
+      if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
+      dispatched.push({ message: params.message, deliveryIntent: params.deliveryIntent, freshProviderContext: params.freshProviderContext });
+      return { threadId: params.threadId, projectId: "proj-1", messageId: params.messageId ?? "m-1", turnCommandId: params.turnCommandId ?? "c-1" };
+    },
+  });
+  adapter.jackOrigin = ORIGIN;
+  t.after(() => adapter.close());
+
+  for (const busySession of [
+    { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-active" },
+    { status: "starting", providerInstanceId: "antigravity", activeTurnId: null },
+    { status: "idle", providerInstanceId: "antigravity", activeTurnId: "run-draining" },
+  ]) {
+    sessionState = busySession;
+    await assert.rejects(
+      adapter.continue({
+        threadId: "t-busy-fresh",
+        messageId: "m-fresh-1",
+        turnCommandId: "c-fresh-1",
+        message: "Fresh prompt while busy",
+        freshProviderContext: true,
+        ...antigravity,
+        ...connectors([jack]),
+      }),
+      (error) => {
+        assert.match(error.message, /Thread already has an active turn/);
+        assert.equal(refusalOf(error).code, "talk.still_answering");
+        assert.equal(classifyFailure({ error }).code, "session_busy");
+        return true;
+      },
+    );
+  }
+  assert.deepEqual(dispatched, [], "zero warm-ups or real turns dispatched onto busy thread");
+  assert.equal(adapter.antigravityProxy.port, null, "refused fresh turn did not even start proxy or mutate connectors");
+
+  // Steer (without freshProviderContext) on the same busy thread STILL works without warm-up.
+  sessionState = { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-active" };
+  await adapter.continue({
+    threadId: "t-busy-fresh",
+    message: "Steer while running",
+    deliveryIntent: "steer",
+    ...antigravity,
+    ...connectors([jack]),
+  });
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].message, "Steer while running");
+  assert.equal(dispatched[0].deliveryIntent, "steer");
+
+  // Idempotent replay of an existing message on a busy thread still succeeds without warm-up.
+  const replay = await adapter.continue({
+    threadId: "t-busy-fresh",
+    messageId: "m-existing",
+    turnCommandId: "c-existing",
+    message: "prior turn",
+    freshProviderContext: true,
+    ...antigravity,
+    ...connectors([jack]),
+  });
+  assert.equal(replay.messageId, "m-existing");
+  assert.equal(dispatched.length, 2);
+});
+
+test("Wave 2: unresolved timed-out warm-up is tracked, blocks subsequent continue until cancelled, then recovers cleanly", async (t) => {
+  const { classifyFailure } = await import("../src/failure-codes.mjs");
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-connectors-unresolved-warmup-")));
+  fs.chmodSync(home, 0o700);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest(), "agents", scope.agentId);
+
+  let warmupLive = false;
+  let allowCancel = false;
+  let warmupState = "pending";
+  const interrupted = [];
+  const dispatched = [];
+  const adapter = new LoopbackRuntimeAdapter({
+    client: {
+      getSettings: async () => ({}),
+      thread: async (id) => ({
+        thread: {
+          id,
+          projectId: "proj-1",
+          worktreePath: workspace,
+          modelSelection: { instanceId: "antigravity", model: antigravity.model },
+          session: warmupLive
+            ? { status: "running", providerInstanceId: "antigravity", activeTurnId: "run-orphan-warm" }
+            : { status: "ready", providerInstanceId: "antigravity", activeTurnId: null },
+          messages: [],
+        },
+      }),
+      turnResult: async ({ threadId, messageId, turnCommandId }) => ({
+        threadId,
+        messageId,
+        turnCommandId,
+        turnId: "run-orphan-warm",
+        assistantMessageId: warmupState === "succeeded" ? "asst-warm" : null,
+        instanceId: "antigravity",
+        model: antigravity.model,
+        effort: null,
+        state: warmupState,
+        outputText: warmupState === "succeeded" ? "READY" : null,
+      }),
+      dispatch: async (cmd) => {
+        if (cmd.type === "thread.turn.interrupt") {
+          interrupted.push(cmd);
+          if (allowCancel) {
+            warmupLive = false;
+            warmupState = "cancelled";
+          }
+        }
+        return { sequence: 1 };
+      },
+    },
+    workspaceHome: home,
+    antigravityWarmupTimeoutMs: 40,
+    antigravityWarmupPollMs: 10,
+    interruptOptions: { startWaitMs: 60, terminalWaitMs: 60, totalBudgetMs: 120, intervalMs: 10 },
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
+      if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
+      dispatched.push(params.message);
+      if (params.message === ANTIGRAVITY_WARMUP_PROMPT && !allowCancel) {
+        warmupLive = true;
+        warmupState = "pending";
+      } else if (params.message === ANTIGRAVITY_WARMUP_PROMPT && allowCancel) {
+        warmupLive = false;
+        warmupState = "succeeded";
+      }
+      return { threadId: params.threadId, projectId: "proj-1", messageId: params.messageId ?? "m-1", turnCommandId: params.turnCommandId ?? "c-1" };
+    },
+  });
+  adapter.jackOrigin = ORIGIN;
+  t.after(() => adapter.close());
+
+  // 1. Warm-up times out AND interruptWarmup() fails to confirm (returns unavailable) -> recorded in unresolvedWarmups.
+  await assert.rejects(
+    adapter.continue({ threadId: "t-orphan", message: "Turn 1", ...antigravity, ...connectors([jack]) }),
+    /Antigravity session warm-up timed out/,
+  );
+  assert.deepEqual(dispatched, [ANTIGRAVITY_WARMUP_PROMPT]);
+  assert.equal(interrupted.length, 1);
+  assert.equal(adapter.unresolvedWarmups.has("t-orphan"), true);
+  const tracked = adapter.unresolvedWarmups.get("t-orphan");
+  assert.equal(tracked.threadId, "t-orphan");
+  assert.ok(tracked.messageId);
+  assert.ok(tracked.turnCommandId);
+
+  // 2. Next continue() attempts cleanup interruptLockFree first; still unconfirmed -> refuses BEFORE dispatching!
+  await assert.rejects(
+    adapter.continue({ threadId: "t-orphan", message: "Turn 2 blocked", ...antigravity, ...connectors([jack]) }),
+    (error) => {
+      assert.match(error.message, /Previous Antigravity session warm-up is still active/);
+      assert.equal(refusalOf(error).code, "talk.still_answering");
+      assert.equal(classifyFailure({ error }).code, "session_busy");
+      return true;
+    },
+  );
+  assert.equal(interrupted.length, 2, "cleanup interrupt was retried under thread lock");
+  assert.deepEqual(dispatched, [ANTIGRAVITY_WARMUP_PROMPT], "no new turn or warm-up dispatched while orphan is unconfirmed");
+  assert.equal(adapter.unresolvedWarmups.has("t-orphan"), true);
+
+  // 3. Once the orphaned warm-up cancels cleanly on retry, unresolvedWarmups clears and continue() proceeds!
+  allowCancel = true;
+  await adapter.continue({ threadId: "t-orphan", message: "Turn 3 recovered", ...antigravity, ...connectors([jack]) });
+  assert.equal(interrupted.length, 3);
+  assert.equal(adapter.unresolvedWarmups.has("t-orphan"), false);
+  assert.equal(dispatched.at(-1), "Turn 3 recovered");
+
+  // 4. Bounded map invariant: inserting > 256 unresolved warmups evicts oldest.
+  for (let i = 0; i < 270; i += 1) {
+    adapter.recordUnresolvedWarmup({ threadId: `t-cap-${i}`, messageId: `m-${i}`, turnCommandId: `c-${i}` });
+  }
+  assert.equal(adapter.unresolvedWarmups.size, 256);
+  assert.equal(adapter.unresolvedWarmups.has("t-cap-0"), false);
+  assert.equal(adapter.unresolvedWarmups.has("t-cap-13"), false);
+  assert.equal(adapter.unresolvedWarmups.has("t-cap-14"), true);
+  assert.equal(adapter.unresolvedWarmups.has("t-cap-269"), true);
+});
+
+test("Wave 2: isAntigravityCold trusts T3 V2 live providerThreads across pairer restarts while failing closed otherwise", () => {
+  const adapter = new LoopbackRuntimeAdapter({ client: {} });
+  assert.equal(adapter.warmAntigravityThreads.size, 0);
+
+  const v2Idle = threadDetailToV1({
+    projection: {
+      thread: { id: "t-v2-restart", projectId: "p1", title: "T", modelSelection: { instanceId: "antigravity", model: antigravity.model } },
+      runs: [{ id: "run-1", ordinal: 1, status: "completed" }],
+      providerThreads: [{ providerInstanceId: "antigravity", status: "idle", pendingBackgroundTasks: [] }],
+    },
+  }, "t-v2-restart").thread;
+
+  // Fresh pairer (empty warmAntigravityThreads) trusts live V2 antigravity providerThread when restarted === false.
+  assert.equal(adapter.isAntigravityCold("t-v2-restart", v2Idle, { restarted: false }), false);
+  assert.equal(adapter.warmAntigravityThreads.has("t-v2-restart"), true);
+
+  // Also trusts active V2 providerThread and providerThreadStatus fallback on a fresh pairer.
+  const adapterActive = new LoopbackRuntimeAdapter({ client: {} });
+  assert.equal(adapterActive.isAntigravityCold("t-v2-active", {
+    id: "t-v2-active",
+    orchestrationProtocol: 2,
+    session: { status: "stopped", providerInstanceId: "antigravity", providerThreadStatus: "idle" },
+  }, { restarted: false }), false);
+  assert.equal(adapterActive.warmAntigravityThreads.has("t-v2-active"), true);
+
+  // Fail-closed: restarted === true ALWAYS reports cold and clears warm cache.
+  assert.equal(adapter.isAntigravityCold("t-v2-restart", v2Idle, { restarted: true }), true);
+  assert.equal(adapter.warmAntigravityThreads.has("t-v2-restart"), false);
+
+  // Fail-closed: non-live V2 providerThreads statuses, wrong provider, empty providerThreads, missing session.
+  for (const status of ["not_loaded", "closed", "error", "archived"]) {
+    const dead = threadDetailToV1({
+      projection: {
+        thread: { id: "t-dead", projectId: "p1", title: "T", modelSelection: { instanceId: "antigravity", model: antigravity.model } },
+        runs: [{ id: "run-1", ordinal: 1, status: "completed" }],
+        providerThreads: [{ providerInstanceId: "antigravity", status, pendingBackgroundTasks: [] }],
+      },
+    }, "t-dead").thread;
+    assert.equal(adapter.isAntigravityCold("t-dead", dead, { restarted: false }), true, `status=${status}`);
+  }
+  const wrongProvider = threadDetailToV1({
+    projection: {
+      thread: { id: "t-codex", projectId: "p1", title: "T", modelSelection: { instanceId: "antigravity", model: antigravity.model } },
+      runs: [{ id: "run-1", ordinal: 1, status: "completed" }],
+      providerThreads: [{ providerInstanceId: "codex", status: "idle", pendingBackgroundTasks: [] }],
+    },
+  }, "t-codex").thread;
+  assert.equal(adapter.isAntigravityCold("t-codex", wrongProvider, { restarted: false }), true);
+
+  const emptyProviders = threadDetailToV1({
+    projection: {
+      thread: { id: "t-empty", projectId: "p1", title: "T", modelSelection: { instanceId: "antigravity", model: antigravity.model } },
+      runs: [{ id: "run-1", ordinal: 1, status: "completed" }],
+      providerThreads: [],
+    },
+  }, "t-empty").thread;
+  assert.equal(adapter.isAntigravityCold("t-empty", emptyProviders, { restarted: false }), true);
+
+  // Fail-closed: V1 thread without warmAntigravityThreads stays cold even when session.status === "ready".
+  const freshV1 = new LoopbackRuntimeAdapter({ client: {} });
+  assert.equal(freshV1.isAntigravityCold("t-v1", {
+    id: "t-v1",
+    session: { status: "ready", providerInstanceId: "antigravity", activeTurnId: null },
+  }, { restarted: false }), true);
 });

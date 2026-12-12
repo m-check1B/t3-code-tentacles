@@ -296,3 +296,176 @@ test("KRA-6578: an in-flight Stop is never evicted by the memory bound", async (
   assert.equal(retarget.status, "target_mismatch");
   await running;
 });
+
+test("Wave 2: queued V2 run behind an active turn is cancelled cleanly without touching the active turn", async () => {
+  const { threadDetailToV1, nativeTurnResult } = await import("../src/t3-v2.mjs");
+  const { TURN_INTERRUPT_STATUSES } = await import("../src/turn-interrupt.mjs");
+  assert.deepEqual([...TURN_INTERRUPT_STATUSES], ["cancelled", "already_terminal", "target_mismatch", "unsupported", "unavailable"]);
+
+  const threadId = "99999999-9999-4999-8999-999999999999";
+  const runs = [
+    { id: "run-active", ordinal: 1, status: "running", userMessageId: "msg-a", providerInstanceId: "antigravity" },
+    { id: "run-queued", ordinal: 2, status: "queued", userMessageId: "msg-b", providerInstanceId: "antigravity" },
+    { id: "run-held", ordinal: 3, status: "queued", queueHeld: true, userMessageId: "msg-c", providerInstanceId: "antigravity" },
+  ];
+  const rawDetail = () => ({
+    snapshotSequence: 10,
+    projection: {
+      thread: { id: threadId, projectId: "proj-1", title: "Queued Stop", worktreePath: "/synthetic/bot-workspace" },
+      runs,
+      messages: [
+        { id: "msg-a", role: "user", runId: "run-active", text: "first" },
+        { id: "msg-b", role: "user", runId: "run-queued", text: "second" },
+        { id: "msg-c", role: "user", runId: "run-held", text: "third" },
+      ],
+      turnItems: [],
+      runtimeRequests: [],
+    },
+  });
+
+  // Verify threadDetailToV1 keeps the actually running turn as activeTurnId and exposes queuedRunIds.
+  const v1 = threadDetailToV1(rawDetail(), threadId).thread;
+  assert.equal(v1.session.status, "running");
+  assert.equal(v1.session.activeTurnId, "run-active");
+  assert.deepEqual(v1.queuedRunIds, ["run-queued", "run-held"]);
+
+  const dispatched = [];
+  const client = {
+    turnResultSource: "native-v2",
+    protocol: async () => 2,
+    talkCapabilities: async () => ({ talkTurnResult: "v1" }),
+    request: async (pathname) => {
+      assert.equal(pathname, `/api/orchestration/threads/${threadId}`);
+      return rawDetail();
+    },
+    thread: async (id) => threadDetailToV1(rawDetail(), id),
+    dispatch: async (command) => {
+      dispatched.push(command);
+      if (command.type === "thread.turn.interrupt") {
+        const target = runs.find((r) => r.id === command.turnId);
+        if (target) setTimeout(() => { target.status = "cancelled"; }, 10);
+      }
+      return { accepted: true };
+    },
+  };
+  const adapter = new LoopbackRuntimeAdapter({
+    client,
+    allowedWorkspaces: ["/synthetic/bot-workspace"],
+    interruptOptions: FAST,
+  });
+
+  // 1. Stop the queued run (run-queued) while run-active is running -> cancels run-queued ONLY!
+  const resQueued = await adapter.interrupt({
+    requestId: "stop-queued-b",
+    threadId,
+    messageId: "msg-b",
+    turnCommandId: "cmd-b",
+    reason: "user_stop",
+    waitMs: 500,
+  });
+  assert.deepEqual(resQueued, {
+    contract: "turn-interrupt-v1",
+    requestId: "stop-queued-b",
+    threadId,
+    messageId: "msg-b",
+    turnCommandId: "cmd-b",
+    status: "cancelled",
+    outcome: null,
+    cancellation: "confirmed_cancelled",
+  });
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].type, "thread.turn.interrupt");
+  assert.equal(dispatched[0].turnId, "run-queued");
+  assert.equal(runs[0].status, "running", "active turn A was NOT interrupted");
+  assert.equal(runs[1].status, "cancelled", "queued turn B WAS cancelled");
+
+  // 2. Stop a held queued run (run-held) even after the active turn finishes (session idle, activeTurnId === null)!
+  runs[0].status = "completed";
+  const resHeld = await adapter.interrupt({
+    requestId: "stop-held-c",
+    threadId,
+    messageId: "msg-c",
+    turnCommandId: "cmd-c",
+    reason: "user_stop",
+  });
+  assert.deepEqual(resHeld, {
+    contract: "turn-interrupt-v1",
+    requestId: "stop-held-c",
+    threadId,
+    messageId: "msg-c",
+    turnCommandId: "cmd-c",
+    status: "cancelled",
+    outcome: null,
+  });
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].turnId, "run-held");
+  assert.equal(runs[2].status, "cancelled");
+
+  // 3. Wire turn-result projection stays strictly closed (never leaks deliveredAs: "queue").
+  const tr = nativeTurnResult(rawDetail(), { threadId, messageId: "msg-b", turnCommandId: "cmd-b" });
+  assert.equal(Object.hasOwn(tr, "deliveredAs"), false);
+});
+
+test("Wave 2: isQueuedRun fallback cancels queued run when client.thread omits queuedRunIds, while non-queued still returns target_mismatch", async () => {
+  const threadId = "88888888-8888-4888-8888-888888888888";
+  const runs = [
+    { id: "run-other-pending", ordinal: 0, status: "preparing", userMessageId: "msg-other-pending" },
+    { id: "run-active", ordinal: 1, status: "running", userMessageId: "msg-a" },
+    { id: "run-queued", ordinal: 2, status: "queued", userMessageId: "msg-b" },
+  ];
+  const rawDetail = () => ({
+    snapshotSequence: 2,
+    projection: {
+      thread: { id: threadId, projectId: "proj-1", worktreePath: "/synthetic/bot-workspace" },
+      runs,
+      messages: [
+        { id: "msg-other-pending", role: "user", runId: "run-other-pending", text: "other" },
+        { id: "msg-a", role: "user", runId: "run-active", text: "a" },
+        { id: "msg-b", role: "user", runId: "run-queued", text: "b" },
+      ],
+      turnItems: [],
+      runtimeRequests: [],
+    },
+  });
+  const dispatched = [];
+  const adapter = new LoopbackRuntimeAdapter({
+    client: {
+      turnResultSource: "native-v2",
+      protocol: async () => 2,
+      talkCapabilities: async () => ({ talkTurnResult: "v1" }),
+      request: async () => rawDetail(),
+      // Simulates a thread mock without queuedRunIds: isQueuedRunOnThread falls back to raw V2 detail.
+      thread: async (id) => ({ thread: { id, worktreePath: "/synthetic/bot-workspace", session: { status: "running", activeTurnId: "run-active" } } }),
+      dispatch: async (cmd) => {
+        dispatched.push(cmd);
+        const target = runs.find((r) => r.id === cmd.turnId);
+        if (target) setTimeout(() => { target.status = "cancelled"; }, 10);
+        return { accepted: true };
+      },
+    },
+    allowedWorkspaces: ["/synthetic/bot-workspace"],
+    interruptOptions: FAST,
+  });
+
+  const cancelled = await adapter.interrupt({
+    requestId: "stop-fallback-q",
+    threadId,
+    messageId: "msg-b",
+    turnCommandId: "cmd-b",
+    reason: "user_stop",
+  });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].turnId, "run-queued");
+
+  // Non-queued pending turn while run-active owns session STILL returns target_mismatch with zero dispatches.
+  const mismatch = await adapter.interrupt({
+    requestId: "stop-other-pending",
+    threadId,
+    messageId: "msg-other-pending",
+    turnCommandId: "cmd-other-pending",
+    reason: "user_stop",
+  });
+  assert.equal(mismatch.status, "target_mismatch");
+  assert.equal(dispatched.length, 1);
+});
