@@ -24,7 +24,7 @@ import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
-import { nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -562,9 +562,15 @@ export class LoopbackRuntimeAdapter {
     this.pendingTurnIdentities = new Map();
     this.withThreadLock = createThreadLock();
     this.interrupter = new TurnInterrupter({
-      readTurnResult: (tuple) => this.turnResult(tuple),
+      readTurnResult: (tuple, options) => this.turnResult(tuple, options),
       readThread: (threadId) => this.client.thread(threadId),
+      readThreadBounded: typeof this.client?.threadDetailBounded === "function"
+        ? (threadId, options) => this.client.threadDetailBounded(threadId, options)
+        : null,
       dispatch: (command) => this.client.dispatch(command),
+      forceStopThread: typeof this.client?.forceStopThread === "function"
+        ? (threadId, options) => this.client.forceStopThread(threadId, options)
+        : null,
       withThreadLock: this.withThreadLock,
       assertThreadInScope: (threadId) => this.requireCachedThreadInScope(threadId),
       isQueuedRun: (threadId, turnId, detail) => this.isQueuedRunOnThread(threadId, turnId, detail),
@@ -659,7 +665,7 @@ export class LoopbackRuntimeAdapter {
     return workspace;
   }
 
-  async readScopedThread(threadId, { wantNativeV2Detail = false, preferShell = !wantNativeV2Detail, fresh = false } = {}) {
+  async readScopedThread(threadId, { wantNativeV2Detail = false, preferShell = !wantNativeV2Detail, fresh = false, bounded = false, maxUserTurns } = {}) {
     if (typeof threadId !== "string" || !SAFE_ID.test(threadId)) {
       throw new Error(REMOTE_WORKSPACE_REFUSAL);
     }
@@ -699,7 +705,9 @@ export class LoopbackRuntimeAdapter {
       }
       if (this.client.turnResultSource === "native-v2" && await this.client.protocol() === V2_PROTOCOL) {
         requireFullThreadId(threadId);
-        rawDetail = await this.client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`);
+        rawDetail = bounded && typeof this.client.threadDetailBounded === "function"
+          ? await this.client.threadDetailBounded(threadId, { maxUserTurns })
+          : await this.client.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}`);
         response = threadDetailToV1(rawDetail, threadId);
       }
     }
@@ -1782,7 +1790,7 @@ export class LoopbackRuntimeAdapter {
     return this.interrupter.interrupt(params);
   }
 
-  async turnResult(params) {
+  async turnResult(params, { bounded = false, maxUserTurns } = {}) {
     const input = requireRecord(params, "turn-result params");
     const keys = ["threadId", "messageId", "turnCommandId"];
     const optionalKeys = new Set(["includeProgress"]);
@@ -1796,10 +1804,10 @@ export class LoopbackRuntimeAdapter {
     }
     const includeProgress = input.includeProgress === true;
     for (const key of keys) requireSafeId(input[key], key);
-    const inflightKey = `${input.threadId}\0${input.messageId}\0${input.turnCommandId}\0${includeProgress ? "1" : "0"}`;
+    const inflightKey = `${input.threadId}\0${input.messageId}\0${input.turnCommandId}\0${includeProgress ? "1" : "0"}\0${bounded === true ? `b:${maxUserTurns ?? ""}` : "f"}`;
     const existing = this.inFlightTurnResults.get(inflightKey);
     if (existing) return existing;
-    const pending = this._readTurnResult(input, keys, { includeProgress }).finally(() => {
+    const pending = this._readTurnResult(input, keys, { includeProgress, bounded: bounded === true, maxUserTurns }).finally(() => {
       if (this.inFlightTurnResults.get(inflightKey) === pending) {
         this.inFlightTurnResults.delete(inflightKey);
       }
@@ -1808,7 +1816,7 @@ export class LoopbackRuntimeAdapter {
     return pending;
   }
 
-  async _readTurnResult(input, keys, { includeProgress = false } = {}) {
+  async _readTurnResult(input, keys, { includeProgress = false, bounded = false, maxUserTurns } = {}) {
     const identityKey = freshWarmupReceiptKey(input.threadId, input.messageId, input.turnCommandId);
     if (!includeProgress
       && identityKey
@@ -1849,12 +1857,12 @@ export class LoopbackRuntimeAdapter {
         }
       }
     }
-    const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true });
+    const { thread: scopedThread, rawDetail } = await this.readScopedThread(input.threadId, { wantNativeV2Detail: true, bounded, maxUserTurns });
     const legacyBody = { threadId: input.threadId, messageId: input.messageId, turnCommandId: input.turnCommandId };
     const result = rawDetail !== null
       ? nativeTurnResult(rawDetail, input, { now: this.now() })
       : (typeof this.client.turnResult === "function"
-        ? await this.client.turnResult(legacyBody)
+        ? await this.client.turnResult(legacyBody, bounded ? { bounded: true, maxUserTurns } : undefined)
         : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: legacyBody }));
     if (rawDetail !== null && identityKey) {
       if (result?.state === "pending" && typeof result.turnId === "string" && result.turnId && result.deliveredAs !== "steer") {
@@ -1916,11 +1924,15 @@ export class LoopbackRuntimeAdapter {
     const progress = includeProgress && result.state === "pending" && rawDetail !== null
       ? nativeTurnProgress(rawDetail, input)
       : null;
+    const tokenUsage = sanitizeTokenUsage(result.tokenUsage);
+    const contextUsage = sanitizeTokenUsage(result.contextUsage);
     return {
       ...Object.fromEntries([...keys, "turnId", "assistantMessageId", "instanceId", "model", "effort", "state", "outputText"].map((key) => [key, result[key]])),
       ...(nativeFresh ? { freshProviderContext: true, nativeContextGeneration: result.nativeContextGeneration } : (warmupFresh ?? {})),
       // Steered into an active run: turnId is that run's, so callers track it, not a new one.
       ...(result.deliveredAs === "steer" ? { deliveredAs: "steer" } : {}),
+      ...(tokenUsage ? { tokenUsage } : {}),
+      ...(contextUsage ? { contextUsage } : {}),
       ...(typed ?? {}),
       ...(failureDetail ? { failureDetail } : {}),
       ...(progress ? { progress } : {}),

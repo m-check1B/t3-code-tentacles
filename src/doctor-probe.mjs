@@ -142,11 +142,17 @@ export async function probeResponds(client, labs, {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error("Responds probe timeout must be a positive integer");
   workspace = privateProbeWorkspace(workspace);
   const interrupter = new TurnInterrupter({
-    readTurnResult: (tuple) => typeof client.turnResult === "function"
-      ? client.turnResult(tuple)
+    readTurnResult: (tuple, options) => typeof client.turnResult === "function"
+      ? client.turnResult(tuple, options)
       : client.request("/api/orchestration/turn-result", { method: "POST", body: tuple }),
     readThread: (threadId) => client.thread(threadId),
+    readThreadBounded: typeof client?.threadDetailBounded === "function"
+      ? (threadId, options) => client.threadDetailBounded(threadId, options)
+      : null,
     dispatch: (command) => client.dispatch(command),
+    forceStopThread: typeof client?.forceStopThread === "function"
+      ? (threadId, options) => client.forceStopThread(threadId, options)
+      : null,
     withThreadLock: createThreadLock(),
     ...interruptOptions,
   });
