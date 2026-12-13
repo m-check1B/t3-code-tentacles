@@ -100,6 +100,7 @@ export function threadCreate(input) {
     interactionMode: input.interactionMode ?? "default",
     branch: input.branch ?? null,
     worktreePath: input.worktreePath ?? null,
+    ...(input.createdBy !== undefined ? { createdBy: input.createdBy } : {}),
     createdAt: input.createdAt ?? now(),
   };
 }
@@ -185,6 +186,10 @@ export function threadTurnStart(input) {
   };
   if (input.modelSelection !== undefined) command.modelSelection = input.modelSelection;
   if (input.titleSeed !== undefined) command.titleSeed = input.titleSeed;
+  if (input.deliveryIntent !== undefined) command.deliveryIntent = input.deliveryIntent;
+  if (input.explicitQueue !== undefined) command.explicitQueue = input.explicitQueue;
+  if (input.createdBy !== undefined) command.createdBy = input.createdBy;
+  if (input.senderThreadId !== undefined) command.senderThreadId = input.senderThreadId;
   return command;
 }
 
@@ -196,6 +201,7 @@ export function threadTurnInterrupt(input) {
     createdAt: input.createdAt ?? now(),
   };
   if (input.turnId !== undefined) command.turnId = input.turnId;
+  if (input.holdQueue !== undefined) command.holdQueue = input.holdQueue;
   return command;
 }
 
@@ -290,7 +296,7 @@ const INTENT_FIELDS = {
   "thread.create": ["threadId", "projectId", "title", "runtimeMode", ...SELECTION_FIELDS],
   "thread.continue": ["threadId", "text", "runtimeMode", "titleSeed", ...SELECTION_FIELDS],
   "thread.restart": ["threadId", "text", "runtimeMode", "titleSeed", ...SELECTION_FIELDS],
-  "thread.interrupt": ["threadId", "turnId"],
+  "thread.interrupt": ["threadId", "turnId", "holdQueue"],
   "thread.stop": THREAD_ONLY,
   "thread.session.stop": THREAD_ONLY,
   "thread.approval.respond": ["threadId", "requestId", "decision"],
@@ -336,7 +342,12 @@ export function buildCommandFromIntent(intent, { commandId, createdAt } = {}) {
       return threadTurnStart({ ...base, threadId: intent.threadId, text: intent.text ?? "", runtimeMode: intent.runtimeMode, ...(explicit ? { modelSelection: modelSelection(intent) } : {}), ...(intent.titleSeed !== undefined ? { titleSeed: intent.titleSeed } : {}) });
     }
     case "thread.interrupt":
-      return threadTurnInterrupt({ ...base, threadId: intent.threadId, ...(intent.turnId !== undefined ? { turnId: intent.turnId } : {}) });
+      return threadTurnInterrupt({
+        ...base,
+        threadId: intent.threadId,
+        ...(intent.turnId !== undefined ? { turnId: intent.turnId } : {}),
+        ...(intent.holdQueue !== undefined ? { holdQueue: intent.holdQueue } : {}),
+      });
     case "thread.stop":
     case "thread.session.stop":
       return threadSessionStop({ ...base, threadId: intent.threadId });

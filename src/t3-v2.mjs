@@ -94,9 +94,9 @@ const FIELDS = {
   "project.create": ["type", "commandId", "projectId", "title", "workspaceRoot", "defaultModelSelection", "createWorkspaceRootIfMissing", "createdAt"],
   "project.meta.update": ["type", "commandId", "projectId", "title", "workspaceRoot", "defaultModelSelection", "scripts"],
   "project.delete": ["type", "commandId", "projectId", "force"],
-  "thread.create": ["type", "commandId", "threadId", "projectId", "title", "modelSelection", "runtimeMode", "interactionMode", "branch", "worktreePath", "createdAt"],
-  "thread.turn.start": ["type", "commandId", "threadId", "message", "modelSelection", "titleSeed", "freshProviderContext", "runtimeMode", "interactionMode", "deliveryIntent", "createdAt"],
-  "thread.turn.interrupt": [...SIMPLE, "turnId"],
+  "thread.create": ["type", "commandId", "threadId", "projectId", "title", "modelSelection", "runtimeMode", "interactionMode", "branch", "worktreePath", "createdBy", "createdAt"],
+  "thread.turn.start": ["type", "commandId", "threadId", "message", "modelSelection", "titleSeed", "freshProviderContext", "runtimeMode", "interactionMode", "deliveryIntent", "explicitQueue", "createdBy", "senderThreadId", "createdAt"],
+  "thread.turn.interrupt": [...SIMPLE, "turnId", "holdQueue"],
   "thread.approval.respond": [...SIMPLE, "requestId", "decision"],
   "thread.user-input.respond": [...SIMPLE, "requestId", "answers"],
   "thread.session.stop": SIMPLE,
@@ -115,10 +115,12 @@ const FIELDS = {
 };
 const ALLOWED = Object.fromEntries(Object.entries(FIELDS).map(([type, keys]) => [type, new Set(keys)]));
 const MESSAGE_FIELDS = new Set(["messageId", "role", "text", "attachments"]);
-// T3 records Tentacles-originated work as user work from a non-UI client.
+// T3 records Tentacles-originated work from a non-UI client; createdBy defaults to "user"
+// unless caller attributes the turn to "agent" or "system" (and optionally names senderThreadId).
 const CREATION = { createdBy: "user", creationSource: "mcp" };
+const CREATION_ACTORS = new Set(["user", "agent", "system"]);
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
-const DELIVERY_INTENTS = new Set(["auto", "steer", "queue"]);
+const DELIVERY_INTENTS = new Set(["auto", "steer", "restart", "queue"]);
 
 const dispatchStep = (payload) => ({ method: "orchestration.dispatchCommand", payload });
 const projectStep = (payload) => ({ method: "projects.mutate", payload });
@@ -143,11 +145,18 @@ export async function translateCommand(command, { readProjection } = {}) {
       return [projectStep({ type: "project.update", ...pick(command, ["commandId", "projectId", "title", "workspaceRoot", "defaultModelSelection", "scripts"]) })];
     case "project.delete":
       return [projectStep(pick(command, ["type", "commandId", "projectId", "force"]))];
-    case "thread.create":
-      return [dispatchStep({ ...pick(command, ["type", "commandId", "threadId", "projectId", "title", "modelSelection", "runtimeMode"]), ...CREATION, interactionMode: command.interactionMode ?? "default", branch: command.branch ?? null, worktreePath: command.worktreePath ?? null })];
+    case "thread.create": {
+      if (command.createdBy !== undefined) requireEnum(command.createdBy, CREATION_ACTORS, "createdBy actor");
+      return [dispatchStep({ ...pick(command, ["type", "commandId", "threadId", "projectId", "title", "modelSelection", "runtimeMode"]), ...CREATION, ...(command.createdBy !== undefined ? { createdBy: command.createdBy } : {}), interactionMode: command.interactionMode ?? "default", branch: command.branch ?? null, worktreePath: command.worktreePath ?? null })];
+    }
     case "thread.turn.start": {
       if (Object.hasOwn(command, "freshProviderContext") && command.freshProviderContext !== true)
         throw new T3V2UnsupportedError("freshProviderContext must be true when dispatched");
+      if (Object.hasOwn(command, "explicitQueue") && typeof command.explicitQueue !== "boolean")
+        throw new T3V2UnsupportedError("explicitQueue must be a boolean");
+      if (command.createdBy !== undefined) requireEnum(command.createdBy, CREATION_ACTORS, "createdBy actor");
+      if (command.senderThreadId !== undefined && (typeof command.senderThreadId !== "string" || command.senderThreadId.trim() === ""))
+        throw new T3V2UnsupportedError("senderThreadId must be a non-empty string");
       if (!isEnum(command.runtimeMode, RUNTIME_MODES))
         throw new T3V2UnsupportedError("T3 V2 turn requires a supported runtime mode prerequisite");
       const intent = command.deliveryIntent ?? "auto";
@@ -165,20 +174,27 @@ export async function translateCommand(command, { readProjection } = {}) {
       if (command.interactionMode !== undefined && command.interactionMode !== "default") {
         steps.push(dispatchStep({ type: "thread.interaction-mode.set", commandId: `${commandId}:interaction-mode`, threadId, interactionMode: command.interactionMode }));
       }
+      const deliveryFields = intent === "queue"
+        ? { dispatchMode: { type: "queue_after_active" }, ...(command.explicitQueue === true ? { explicitQueue: true } : {}) }
+        : (command.explicitQueue === true && command.deliveryIntent === undefined
+          ? { dispatchMode: { type: "queue_after_active" }, explicitQueue: true }
+          : { deliveryIntent: intent, dispatchMode: { type: "start_immediately" }, ...(command.explicitQueue === true ? { explicitQueue: true } : {}) });
       steps.push(dispatchStep({
         type: "message.dispatch",
         runtimeMode: command.runtimeMode,
         commandId,
         ...CREATION,
+        ...(command.createdBy !== undefined ? { createdBy: command.createdBy } : {}),
+        ...(command.senderThreadId !== undefined ? { senderThreadId: command.senderThreadId } : {}),
         threadId,
         messageId: message.messageId,
         text: message.text ?? "",
         attachments: message.attachments ?? [],
         ...pick(command, ["modelSelection", "titleSeed", "freshProviderContext"]),
-        // The server resolves steer/queue against its own serialized thread state.
-        // T3 has no "queue" intent: like its own composer, queue omits the intent
+        // The server resolves steer/restart/queue against its own serialized thread state.
+        // T3 has no "queue" deliveryIntent: like its own composer, queue omits the intent
         // and asks to run after the active turn (T3 starts it at once when idle).
-        ...(intent === "queue" ? { dispatchMode: { type: "queue_after_active" } } : { deliveryIntent: intent, dispatchMode: { type: "start_immediately" } }),
+        ...deliveryFields,
       }));
       steps.at(-1).method = PATCHED_MESSAGE_METHOD;
       return steps;
@@ -193,13 +209,21 @@ export async function translateCommand(command, { readProjection } = {}) {
       return [dispatchStep({ type: "thread.stop", commandId, threadId })];
     }
     case "thread.turn.interrupt": {
+      if (Object.hasOwn(command, "holdQueue") && typeof command.holdQueue !== "boolean")
+        throw new T3V2UnsupportedError("holdQueue must be a boolean");
       let runId = command.turnId;
       if (runId === undefined) {
         if (typeof readProjection !== "function") throw new T3V2UnsupportedError("T3 V2 interrupt needs a projection read");
         runId = validatedRuns(await readProjection(threadId)).filter((run) => ACTIVE_RUN.has(run.status) && run.status !== "queued").at(-1)?.id;
         if (runId === undefined) return [];
       }
-      return [dispatchStep({ type: "run.interrupt", commandId, threadId, runId })];
+      return [dispatchStep({
+        type: "run.interrupt",
+        commandId,
+        threadId,
+        runId,
+        ...(command.holdQueue !== undefined ? { holdQueue: command.holdQueue } : {}),
+      })];
     }
     case "thread.approval.respond":
       return [dispatchStep({ type: "runtime-request.respond", commandId, threadId, requestId: command.requestId, decision: command.decision })];
@@ -251,9 +275,29 @@ function validatedRuns(projection) {
   return runs.sort((left, right) => (left.ordinal ?? 0) - (right.ordinal ?? 0));
 }
 
-// Contract enum boundary (T3 stable v0.1.0 orchestrationV2/providerPolicy/
-// threadPullRequest). Unknown discriminants must not hide work either.
-const TURN_ITEM_TYPES = new Set(["notification", "user_message", "assistant_message", "reasoning", "proposed_plan", "todo_list", "user_input_request", "file_change", "command_execution", "file_search", "web_search", "approval_request", "checkpoint", "run_interrupt_request", "run_interrupt_result", "system_notice", "error", "compaction", "handoff", "fork", "thread_created", "subagent", "dynamic_tool", "secret_request"]);
+// Contract enum boundary (T3 v0.1.15 orchestrationV2/providerPolicy/
+// threadPullRequest). Known work types are strictly validated; unknown future
+// turn-item types are tolerated (warn once + ignore, matching T3's
+// ForwardCompatibleUnion philosophy) so newer T3 cards never break reads.
+export const TURN_ITEM_TYPES = new Set([
+  "notification", "user_message", "assistant_message", "reasoning", "proposed_plan",
+  "todo_list", "user_input_request", "file_change", "command_execution", "file_search",
+  "web_search", "approval_request", "checkpoint", "run_interrupt_request",
+  "run_interrupt_result", "system_notice", "error", "compaction", "handoff", "fork",
+  "thread_created", "subagent", "dynamic_tool", "secret_request",
+  "link_request", "handoff_request", "feedback_request",
+]);
+const WARNED_UNKNOWN_TURN_ITEM_TYPES = new Set();
+const MAX_WARNED_UNKNOWN_TURN_ITEM_TYPES = 64;
+
+function warnUnknownTurnItemType(type) {
+  const safe = String(type).replace(/[^\w.:-]/g, "?").slice(0, 64);
+  if (WARNED_UNKNOWN_TURN_ITEM_TYPES.has(safe)) return;
+  if (WARNED_UNKNOWN_TURN_ITEM_TYPES.size < MAX_WARNED_UNKNOWN_TURN_ITEM_TYPES) {
+    WARNED_UNKNOWN_TURN_ITEM_TYPES.add(safe);
+  }
+  process.stderr.write(`tentacles: ignoring unknown T3 V2 turn-item type "${safe}" (forward-compatible)\n`);
+}
 const REQUEST_KINDS = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission", "dynamic_tool_call", "user_input", "auth_refresh"]);
 const PR_SOURCES = new Set(["manual", "created", "agent", "stack", "stack-dismissed"]);
 const REQUEST_STATUSES = new Set(["pending", "resolved", "expired", "cancelled"]);
@@ -288,9 +332,17 @@ function validateBackgroundWork(projection) {
   }
   // Validate before any short circuit or persistent/rollback exemption can
   // turn an unknown state into evidence that the thread has stopped.
+  // Unknown future turn-item types warn and are ignored gracefully rather than
+  // crashing projection reads when T3 introduces new card/item discriminants.
   for (const item of projection.turnItems ?? []) {
-    requireEnum(item?.type, TURN_ITEM_TYPES, "turn-item type");
-    if (!isRecord(item) || (workTypes.has(item.type) && !isEnum(item.status, knownWorkStatuses)))
+    if (!isRecord(item) || typeof item.type !== "string" || item.type === "") {
+      throw new T3V2UnsupportedError("T3 V2 adapter does not know turn-item type");
+    }
+    if (!TURN_ITEM_TYPES.has(item.type)) {
+      warnUnknownTurnItemType(item.type);
+      continue;
+    }
+    if (workTypes.has(item.type) && !isEnum(item.status, knownWorkStatuses))
       throw new T3V2UnsupportedError("T3 V2 adapter does not know background-work status");
   }
   for (const agent of projection.subagents ?? []) {
@@ -443,18 +495,133 @@ export function toolActivities(projection) {
   return activities;
 }
 
+const isNonNegFinite = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const isPosFinite = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
+const isUsageTimestamp = (value) => typeof value === "string" && value.length > 0 && value.length <= 64 && Number.isFinite(Date.parse(value));
+
+/**
+ * Sanitize T3 V2 `providerTurn.tokenUsage` (`OrchestrationV2ProviderTurnTokenUsage`)
+ * or `providerThread.contextUsage` (`ThreadTokenUsageSnapshot`) to a closed,
+ * typed additive record (never copying arbitrary upstream text/blobs).
+ */
+export function sanitizeTokenUsage(raw) {
+  if (!isRecord(raw) || !isNonNegFinite(raw.usedTokens)) return null;
+  const out = { usedTokens: raw.usedTokens };
+  if (raw.maxTokens === null || isNonNegFinite(raw.maxTokens)) out.maxTokens = raw.maxTokens;
+  for (const key of [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "reasoningOutputTokens",
+    "totalProcessedTokens",
+    "lastUsedTokens",
+    "lastInputTokens",
+    "lastCachedInputTokens",
+    "lastOutputTokens",
+    "lastReasoningOutputTokens",
+    "toolUses",
+    "durationMs",
+  ]) {
+    if (isNonNegFinite(raw[key])) out[key] = raw[key];
+  }
+  for (const key of ["autoCompactThreshold", "promptCacheTtlMs"]) {
+    if (isPosFinite(raw[key])) out[key] = raw[key];
+  }
+  if (isUsageTimestamp(raw.promptCacheExpiresAt)) out.promptCacheExpiresAt = raw.promptCacheExpiresAt;
+  if (isUsageTimestamp(raw.updatedAt)) out.updatedAt = raw.updatedAt;
+  if (typeof raw.compactsAutomatically === "boolean") out.compactsAutomatically = raw.compactsAutomatically;
+  if (isRecord(raw.cost)
+    && typeof raw.cost.amount === "number" && Number.isFinite(raw.cost.amount)
+    && typeof raw.cost.currency === "string" && raw.cost.currency.length > 0 && raw.cost.currency.length <= 32) {
+    out.cost = { amount: raw.cost.amount, currency: raw.cost.currency };
+  }
+  return out;
+}
+
+function providerThreadInstanceId(provider) {
+  if (typeof provider?.providerInstanceId === "string" && provider.providerInstanceId !== "") return provider.providerInstanceId;
+  if (typeof provider?.providerName === "string" && provider.providerName !== "") return provider.providerName;
+  if (typeof provider?.provider === "string" && provider.provider !== "") return provider.provider;
+  return null;
+}
+
+function selectProviderContextUsage(projection, { providerThreadId = null, instanceId = null } = {}) {
+  const providers = (Array.isArray(projection?.providerThreads) ? projection.providerThreads : [])
+    .filter((provider) => isRecord(provider) && sanitizeTokenUsage(provider.contextUsage) !== null);
+  if (providers.length === 0) return null;
+  if (typeof providerThreadId === "string" && providerThreadId !== "") {
+    const exact = providers.findLast((provider) => provider.id === providerThreadId);
+    if (exact) return sanitizeTokenUsage(exact.contextUsage);
+  }
+  const byInstance = instanceId
+    ? providers.filter((provider) => {
+      const id = providerThreadInstanceId(provider);
+      return !id || id === instanceId;
+    })
+    : providers;
+  const candidates = byInstance.length > 0 ? byInstance : providers;
+  const live = candidates.findLast((provider) => provider.status === "active" || provider.status === "idle");
+  return sanitizeTokenUsage((live ?? candidates.at(-1)).contextUsage);
+}
+
+function latestTokenUsageFromTurns(turns) {
+  let best = null;
+  let bestOrdinal = -Infinity;
+  for (const turn of turns) {
+    const usage = sanitizeTokenUsage(turn?.tokenUsage);
+    if (!usage) continue;
+    const ordinal = typeof turn.ordinal === "number" && Number.isFinite(turn.ordinal) ? turn.ordinal : 0;
+    if (best === null || ordinal >= bestOrdinal) {
+      best = usage;
+      bestOrdinal = ordinal;
+    }
+  }
+  return best;
+}
+
+function selectLatestTokenUsage(projection, { run = null, runs = [] } = {}) {
+  const turns = (Array.isArray(projection?.providerTurns) ? projection.providerTurns : [])
+    .filter((turn) => isRecord(turn) && turn.promptDropped !== true);
+  if (turns.length === 0) return null;
+  if (run === null) return latestTokenUsageFromTurns(turns);
+
+  const attempts = (Array.isArray(projection?.attempts) ? projection.attempts : [])
+    .filter((attempt) => isRecord(attempt) && attempt.runId === run.id);
+  const attemptIds = new Set(attempts.map((attempt) => attempt.id).filter((id) => typeof id === "string" && id !== ""));
+  if (typeof run.activeAttemptId === "string" && run.activeAttemptId !== "") attemptIds.add(run.activeAttemptId);
+  const providerTurnIds = new Set(attempts.map((attempt) => attempt.providerTurnId).filter((id) => typeof id === "string" && id !== ""));
+
+  const matched = turns.filter((turn) => (
+    (typeof turn.runAttemptId === "string" && attemptIds.has(turn.runAttemptId))
+    || (typeof turn.id === "string" && providerTurnIds.has(turn.id))
+    || (typeof turn.runId === "string" && turn.runId === run.id)
+  ));
+  if (matched.length > 0) return latestTokenUsageFromTurns(matched);
+
+  // Fallback for simplified projections that omit `attempts` / `runAttemptId`:
+  // attribute only to the latest run on the same provider thread (or thread).
+  const isLatestOverall = runs.length > 0 && runs.at(-1)?.id === run.id;
+  if (typeof run.providerThreadId === "string" && run.providerThreadId !== "") {
+    const latestForProviderThread = runs.filter((candidate) => candidate.providerThreadId === run.providerThreadId).at(-1);
+    if (latestForProviderThread?.id === run.id) {
+      const sameProviderThread = turns.filter((turn) => turn.providerThreadId === run.providerThreadId && turn.runAttemptId == null);
+      if (sameProviderThread.length > 0) return latestTokenUsageFromTurns(sameProviderThread);
+    }
+  }
+  if (isLatestOverall && turns.every((turn) => turn.runAttemptId == null && turn.runId == null)) {
+    return latestTokenUsageFromTurns(turns);
+  }
+  return null;
+}
+
 function projectedProviderThreads(projection) {
   return (projection.providerThreads ?? []).map((provider) => {
-    const instanceId = typeof provider.providerInstanceId === "string" && provider.providerInstanceId !== ""
-      ? provider.providerInstanceId
-      : typeof provider.providerName === "string" && provider.providerName !== ""
-        ? provider.providerName
-        : typeof provider.provider === "string" && provider.provider !== ""
-          ? provider.provider
-          : null;
+    const instanceId = providerThreadInstanceId(provider);
+    const contextUsage = sanitizeTokenUsage(provider.contextUsage);
     return {
       status: provider.status,
       ...(instanceId !== null ? { providerInstanceId: instanceId } : {}),
+      ...(contextUsage ? { contextUsage } : {}),
     };
   });
 }
@@ -496,6 +663,11 @@ export function threadDetailToV1(detail, threadId) {
     updatedAt: projection.updatedAt,
   });
   const providerThreadStatus = liveProviderThreadStatus(providerThreads, summary.session.providerInstanceId);
+  const contextUsage = selectProviderContextUsage(projection, {
+    providerThreadId: active?.providerThreadId ?? latest?.providerThreadId ?? null,
+    instanceId: summary.session.providerInstanceId,
+  });
+  const tokenUsage = selectLatestTokenUsage(projection);
   for (const message of projection.messages ?? []) requireEnum(message?.role, MESSAGE_ROLES, "message role");
   const messages = (projection.messages ?? [])
     .filter((message) => message.role === "user" || message.role === "assistant")
@@ -517,6 +689,8 @@ export function threadDetailToV1(detail, threadId) {
         providerThreadStatus,
       },
       providerThreads,
+      ...(contextUsage ? { contextUsage } : {}),
+      ...(tokenUsage ? { tokenUsage } : {}),
       queuedRunIds,
       orchestrationProtocol: V2_PROTOCOL,
       lifecycleWorkPending: hasPendingWork(projection, runs),
@@ -630,17 +804,26 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
   };
   // The host run's fresh context is never proof for a message steered into it.
   const fresh = run.freshContext === true && !steered ? { freshProviderContext: true, nativeContextGeneration: turnCommandId } : {};
+  const tokenUsage = selectLatestTokenUsage(projection, { run, runs });
+  const contextUsage = selectProviderContextUsage(projection, {
+    providerThreadId: run.providerThreadId ?? null,
+    instanceId: identity.instanceId,
+  });
+  const usageFields = {
+    ...(tokenUsage ? { tokenUsage } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
+  };
   let state = RUN_RESULT_STATE[run.status] ?? "pending";
   // A host run's outcome is the steer's only once the steer is proven delivered.
   if (steered && state !== "pending") {
     const delivery = steerDelivery(projection, run, messageId, now);
-    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending" };
+    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending", ...usageFields };
   }
   const assistant = messages.filter((message) => message?.role === "assistant" && message.runId === run.id && message.streaming !== true && typeof message.text === "string").at(-1);
   if (state === "succeeded" && !assistant) {
-    return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh };
+    return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh, ...usageFields };
   }
-  if (state === "succeeded") return { ...base, ...identity, assistantMessageId: safeResultId(assistant.id), outputText: assistant.text, state, ...fresh };
+  if (state === "succeeded") return { ...base, ...identity, assistantMessageId: safeResultId(assistant.id), outputText: assistant.text, state, ...fresh, ...usageFields };
   const failure = state === "failed"
     ? (Array.isArray(projection.turnItems) ? projection.turnItems : []).filter((item) => item?.runId === run.id && item.type === "error").at(-1)
     : undefined;
@@ -648,6 +831,7 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
     ...base, ...identity, assistantMessageId: null, outputText: null, state,
     ...(typeof failure?.failure?.message === "string" ? { error: failure.failure.message } : {}),
     ...(state === "pending" ? {} : fresh),
+    ...usageFields,
   };
 }
 

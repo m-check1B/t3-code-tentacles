@@ -137,7 +137,9 @@ test("deliveryIntent maps to T3's own steer and queue dispatch shapes", async ()
   const queue = await last(turnStart({ deliveryIntent: "queue" }));
   assert.equal(Object.hasOwn(queue, "deliveryIntent"), false);
   assert.deepEqual(queue.dispatchMode, { type: "queue_after_active" });
-  await assert.rejects(translateCommand(turnStart({ deliveryIntent: "restart" })), /delivery intent/);
+  const restart = await last(turnStart({ deliveryIntent: "restart" }));
+  assert.deepEqual([restart.deliveryIntent, restart.dispatchMode], ["restart", { type: "start_immediately" }]);
+  await assert.rejects(translateCommand(turnStart({ deliveryIntent: "bogus" })), /delivery intent/);
 });
 
 test("delivery ack tells a new turn, a queued run, a steer and a pending placement apart", () => {

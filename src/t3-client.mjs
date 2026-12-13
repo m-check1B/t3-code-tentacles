@@ -139,6 +139,7 @@ export class T3Client {
     this.shellInFlight = null;
     this.shellCacheEpoch = 0;
     this.pendingTurnIdentities = new Map();
+    this.boundedThreadUnsupported = false;
     if (!["auto", "1", "2", 1, 2].includes(orchestrationProtocol)) {
       throw new Error("T3_ORCHESTRATION_PROTOCOL must be auto, 1 or 2");
     }
@@ -328,6 +329,61 @@ export class T3Client {
     return this.request(`/api/orchestration/threads/${encodeURIComponent(threadId)}${suffix}`);
   }
 
+  // T3 v0.1.15 bounded thread snapshot: fetches only the recent window instead of
+  // an unbounded 128 MiB full thread history, with transparent fallback to
+  // /api/orchestration/threads/:id when an older T3 returns 404/405 or SPA HTML.
+  async threadDetailBounded(threadId, { maxUserTurns, signal } = {}) {
+    if (typeof threadId !== "string" || threadId === "") {
+      throw new Error("threadId must be a non-empty string");
+    }
+    const query = new URLSearchParams();
+    if (maxUserTurns !== undefined) {
+      if (!Number.isInteger(maxUserTurns) || maxUserTurns < 1) {
+        throw new Error("maxUserTurns must be a positive integer");
+      }
+      query.set("maxUserTurns", String(maxUserTurns));
+    }
+    const encodedId = encodeURIComponent(threadId);
+    const fullPath = `/api/orchestration/threads/${encodedId}`;
+    if (await this.protocol({ signal }) !== V2_PROTOCOL || this.boundedThreadUnsupported) {
+      return this.request(fullPath, { signal });
+    }
+    const suffix = query.size > 0 ? `?${query.toString()}` : "";
+    let fellBack = false;
+    try {
+      const payload = await this.request(`${fullPath}/bounded${suffix}`, { signal });
+      if (isPlainRecord(payload) && isPlainRecord(payload.projection)) {
+        return payload;
+      }
+      fellBack = true;
+    } catch (error) {
+      if (!(error instanceof T3HttpError && [404, 405].includes(error.status))) {
+        throw error;
+      }
+      fellBack = true;
+    }
+    const fallback = await this.request(fullPath, { signal });
+    // Remember /bounded as unsupported only when the same thread exists on the
+    // unbounded route (so a genuine thread-not-found 404 never disables /bounded).
+    if (fellBack) this.boundedThreadUnsupported = true;
+    return fallback;
+  }
+
+  // T3 v0.1.15 escape hatch for hung providers when run.interrupt times out.
+  async forceStopThread(threadId, { runId, timeoutMs = 15_000, signal } = {}) {
+    requireFullThreadId(threadId);
+    if (await this.protocol({ signal }) !== V2_PROTOCOL) {
+      throw new T3V2UnsupportedError("orchestration.forceStopThread requires T3 orchestration protocol 2");
+    }
+    const payload = {
+      threadId,
+      ...(typeof runId === "string" && runId !== "" ? { runId } : {}),
+    };
+    const result = await this.rpc("orchestration.forceStopThread", payload, { timeoutMs, signal });
+    this.invalidateShellCache();
+    return result;
+  }
+
   async dispatch(command) {
     if (command?.type === "thread.turn.start" && Object.hasOwn(command, "freshProviderContext")) {
       if (command.freshProviderContext !== true) throw new T3V2UnsupportedError("freshProviderContext must be true when dispatched");
@@ -470,7 +526,7 @@ export class T3Client {
   }
 
   // Exact turn result for { threadId, messageId, turnCommandId }.
-  async turnResult(tuple, { signal } = {}) {
+  async turnResult(tuple, { signal, bounded = false, maxUserTurns } = {}) {
     if (this.turnResultSource === undefined) {
       try { await this.talkCapabilities({ signal }); } catch { /* the POST below reports the failure */ }
     }
@@ -504,7 +560,9 @@ export class T3Client {
       }
       this.pendingTurnIdentities.delete(key);
     }
-    const detail = await this.request(`/api/orchestration/threads/${encodeURIComponent(tuple.threadId)}`, { signal });
+    const detail = bounded
+      ? await this.threadDetailBounded(tuple.threadId, { maxUserTurns, signal })
+      : await this.request(`/api/orchestration/threads/${encodeURIComponent(tuple.threadId)}`, { signal });
     const result = nativeTurnResult(detail, tuple);
     if (key) {
       if (result.state === "pending" && typeof result.turnId === "string" && result.turnId && result.deliveredAs !== "steer") {
