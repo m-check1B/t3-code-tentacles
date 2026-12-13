@@ -41,6 +41,15 @@ export function antigravityRealTurnIds(key) {
   };
 }
 
+/** Deterministic ids for a continuation warm-up derived from the real turn's operation identity (P1-25). */
+export function antigravityContinueWarmupIds({ threadId, messageId = "", turnCommandId = "", attempt = 0 }) {
+  const seed = `${threadId}\0${messageId}\0${turnCommandId}\0attempt:${attempt}`;
+  return {
+    turnCommandId: deterministicUuid(`antigravity-continue-warmup-cmd:${seed}`),
+    messageId: deterministicUuid(`antigravity-continue-warmup-msg:${seed}`),
+  };
+}
+
 // Minimum desktop setup-link contract; a version alone never proves readiness.
 export const ANTIGRAVITY_MIN_T3_VERSION = "0.0.43";
 

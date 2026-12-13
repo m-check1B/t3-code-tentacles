@@ -384,7 +384,75 @@ function sessionStatus(status) {
   return SESSION_STATUS[status];
 }
 
-function v1Thread(thread, { status, activeRunId, lastError, pendingKinds, updatedAt }) {
+export const LIVE_PROVIDER_THREAD_STATUSES = Object.freeze(["active", "idle"]);
+export const STOPPED_PROVIDER_THREAD_STATUSES = Object.freeze(["not_loaded", "closed", "archived", "error"]);
+const LIVE_PROVIDER_THREAD_STATUS_SET = new Set(LIVE_PROVIDER_THREAD_STATUSES);
+const STOPPED_PROVIDER_THREAD_STATUS_SET = new Set(STOPPED_PROVIDER_THREAD_STATUSES);
+
+function normalizeProviderSessionStatus(raw) {
+  if (typeof raw !== "string") return null;
+  if (LIVE_PROVIDER_THREAD_STATUS_SET.has(raw) || STOPPED_PROVIDER_THREAD_STATUS_SET.has(raw)) return raw;
+  if (raw === "running" || raw === "ready" || raw === "starting") return "active";
+  if (raw === "stopped") return "closed";
+  return null;
+}
+
+export function isV2Thread(thread) {
+  return Boolean(
+    isRecord(thread)
+    && (thread.orchestrationProtocol === V2_PROTOCOL
+      || Array.isArray(thread.providerThreads)
+      || typeof thread.session?.providerThreadStatus === "string"
+      || typeof thread.session?.providerProcessRunning === "boolean"),
+  );
+}
+
+/**
+ * Distinguishes a genuinely stopped/exited provider process from a completed/idle
+ * V2 run whose provider process is still alive in RAM (P1-22).
+ * Returns "live" | "stopped" | "unknown".
+ */
+export function providerProcessState(thread) {
+  if (!isRecord(thread)) return "unknown";
+  const session = isRecord(thread.session) ? thread.session : null;
+  if (isV2Thread(thread)) {
+    if (Array.isArray(thread.providerThreads)) {
+      const instanceId = session?.providerInstanceId ?? thread.modelSelection?.instanceId ?? null;
+      const matching = instanceId
+        ? thread.providerThreads.filter((entry) => isRecord(entry) && (!entry.providerInstanceId || entry.providerInstanceId === instanceId))
+        : thread.providerThreads.filter(isRecord);
+      if (matching.some((entry) => LIVE_PROVIDER_THREAD_STATUS_SET.has(entry.status))) {
+        return "live";
+      }
+      return "stopped";
+    }
+    if (typeof session?.providerThreadStatus === "string") {
+      if (LIVE_PROVIDER_THREAD_STATUS_SET.has(session.providerThreadStatus)) return "live";
+      if (STOPPED_PROVIDER_THREAD_STATUS_SET.has(session.providerThreadStatus)) return "stopped";
+    }
+    if (typeof session?.providerProcessRunning === "boolean") {
+      return session.providerProcessRunning ? "live" : "stopped";
+    }
+    if (session && (session.activeTurnId != null || session.status === "running" || session.status === "starting")) {
+      return "live";
+    }
+    // A V2 shell-only summary omits providerThreads; completed/idle run status
+    // NEVER proves the underlying provider process has exited.
+    return "unknown";
+  }
+  const status = session?.status ?? null;
+  if (status === null || status === "stopped" || status === "error") return "stopped";
+  if (status === "ready" || status === "idle" || status === "running" || status === "starting") return "live";
+  return "unknown";
+}
+
+function v1Thread(thread, { status, activeRunId, lastError, pendingKinds, updatedAt, providerThreadStatus = undefined }) {
+  const normalizedProviderStatus = normalizeProviderSessionStatus(
+    providerThreadStatus ?? thread.providerThreadStatus ?? thread.providerSession?.status ?? null,
+  );
+  const providerProcessRunning = normalizedProviderStatus === null
+    ? null
+    : LIVE_PROVIDER_THREAD_STATUS_SET.has(normalizedProviderStatus);
   return {
     orchestrationProtocol: V2_PROTOCOL,
     lifecycleWorkPending: ACTIVE_RUN.has(status) || (thread.pendingBackgroundTasks ?? []).length > 0,
@@ -407,6 +475,8 @@ function v1Thread(thread, { status, activeRunId, lastError, pendingKinds, update
       // Retain the validated native status for observation counters: V1 maps
       // both V2 idle and interrupted to stopped for lifecycle compatibility.
       sourceStatus: status,
+      ...(normalizedProviderStatus !== null ? { providerThreadStatus: normalizedProviderStatus } : {}),
+      ...(providerProcessRunning !== null ? { providerProcessRunning } : {}),
       activeTurnId: activeRunId ?? null,
       providerName: thread.providerInstanceId ?? thread.modelSelection?.instanceId ?? null,
       providerInstanceId: thread.providerInstanceId ?? thread.modelSelection?.instanceId ?? null,
@@ -662,7 +732,11 @@ export function threadDetailToV1(detail, threadId) {
     pendingKinds,
     updatedAt: projection.updatedAt,
   });
-  const providerThreadStatus = liveProviderThreadStatus(providerThreads, summary.session.providerInstanceId);
+  const providerThreadStatus = liveProviderThreadStatus(providerThreads, summary.session.providerInstanceId)
+    ?? normalizeProviderSessionStatus(projection.providerSession?.status ?? thread.providerSession?.status ?? null);
+  const providerProcessRunning = providerThreadStatus !== null
+    ? LIVE_PROVIDER_THREAD_STATUS_SET.has(providerThreadStatus)
+    : false;
   const contextUsage = selectProviderContextUsage(projection, {
     providerThreadId: active?.providerThreadId ?? latest?.providerThreadId ?? null,
     instanceId: summary.session.providerInstanceId,
@@ -687,6 +761,7 @@ export function threadDetailToV1(detail, threadId) {
       session: {
         ...summary.session,
         providerThreadStatus,
+        providerProcessRunning,
       },
       providerThreads,
       ...(contextUsage ? { contextUsage } : {}),

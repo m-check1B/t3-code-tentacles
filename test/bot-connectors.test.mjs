@@ -49,6 +49,8 @@ function setup({ jackOrigin = ORIGIN, running = () => false } = {}) {
     },
     workspaceHome: home,
     codexFiles,
+    // Pure config-write mock harness (no ACP subprocess sends MCP HTTP traffic to proxy).
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
     originateImpl: (_client, params) => { sent.push(params); return { ok: true }; },
     // The same hook contract continueThread uses: stop first, then the hook writes.
@@ -277,7 +279,8 @@ test("Jack's own tools and a connector reach Local Codex through a trusted per-f
   assert.match(toml, /\[mcp_servers\.jack\]\nurl = "https:\/\/jack\.example\/mcp"\nhttp_headers = \{ "Authorization" = "Bearer synthetic-turn-token" \}/);
   assert.match(toml, /\[mcp_servers\.microsoft-learn\]\nurl = "https:\/\/learn\.microsoft\.com\/api\/mcp"\n/);
   assert.equal(fs.statSync(path.join(workspace, ".codex", "config.toml")).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(path.join(workspace, ".mcp.json")).mode & 0o777, 0o600);
+  // P1-26: Codex turns write ONLY .codex/config.toml (never authenticated .mcp.json).
+  assert.equal(fs.existsSync(path.join(workspace, ".mcp.json")), false);
   // T3's Codex home now trusts exactly this workspace, once.
   const trust = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
   assert.equal(trust.split(`[projects.${JSON.stringify(workspace)}]`).length, 2);
@@ -458,7 +461,7 @@ test("B3 P3-2 on #101: a planted .codex or .claude link, or a directory file tar
     [".claude", () => { fs.rmSync(path.join(workspace, ".claude"), { recursive: true }); fs.symlinkSync(elsewhere, path.join(workspace, ".claude")); }, /real directory|director/],
     // B3 P3-3 on #105: the custody guard refuses with a fixed text and leaves no temp file.
     [".claude/settings.local.json", () => { fs.mkdirSync(path.join(workspace, ".claude"), { recursive: true, mode: 0o700 }); fs.rmSync(path.join(workspace, ".claude/settings.local.json"), { force: true }); fs.mkdirSync(path.join(workspace, ".claude/settings.local.json")); }, { message: "Talk instruction guard file must not be a directory" }],
-    [".mcp.json", () => { fs.rmSync(path.join(workspace, ".mcp.json")); fs.mkdirSync(path.join(workspace, ".mcp.json")); }, /must not be a directory/],
+    [".mcp.json", () => { fs.rmSync(path.join(workspace, ".mcp.json"), { force: true }); fs.mkdirSync(path.join(workspace, ".mcp.json")); }, /must not be a directory/],
   ];
   for (const [name, plant, message] of plants) {
     plant();
@@ -1690,14 +1693,17 @@ test("Antigravity is promoted by default and uses the in-process loopback HTTP p
     /Antigravity MCP proxy is required and must be started/,
   );
 
-  // Another lab's turn leaves Antigravity's files as they are (while revoking RAM routes); an Antigravity clear empties mcp_config.json.
+  // Another lab's turn leaves Antigravity's files as they are (while revoking RAM routes);
+  // under P1-26 Antigravity never wrote .mcp.json so Claude's empty clear needs no Claude stop,
+  // while an Antigravity clear empties mcp_config.json and stops.
   const written = fs.readFileSync(path.join(plugin, "mcp_config.json"), "utf8");
+  assert.equal(fs.existsSync(path.join(workspace, ".codex", "config.toml")), false);
   await adapter.continue({ threadId: "t1", message: "again", ...claude, ...connectors([]) });
   assert.equal(fs.readFileSync(path.join(plugin, "mcp_config.json"), "utf8"), written);
   assert.equal(adapter.antigravityProxy.entryFor(workspace, "jack"), null);
-  assert.deepEqual(stops, ["t1", "t1", "t1"]);
+  assert.deepEqual(stops, ["t1", "t1"]);
   await adapter.continue({ threadId: "t1", message: "again", ...antigravity, ...connectors([]) });
-  assert.deepEqual(stops, ["t1", "t1", "t1", "t1"]);
+  assert.deepEqual(stops, ["t1", "t1", "t1"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, "mcp_config.json"), "utf8")).mcpServers, {});
   assert.equal(JSON.stringify(sent).includes("synthetic-turn-token"), false);
 });
@@ -1813,6 +1819,7 @@ test("Antigravity cold-session warm-up runs once on cold turns with servers and 
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
     originateImpl: async (_client, params) => {
       seq += 1;
@@ -1891,7 +1898,8 @@ test("Antigravity cold-session warm-up runs once on cold turns with servers and 
   assert.equal(dispatched.length, 9);
   assert.equal(dispatched[8].message, "Plain AG prompt");
 
-  // 6. Failed warm-up does NOT mark thread warm and never leaks bearer tokens.
+  // 6. P1-23: Failed warm-up retries once (bounded recovery), then fails closed without launching real turn blind!
+  const failingDispatched = [];
   const failingAdapter = new LoopbackRuntimeAdapter({
     client: {
       getSettings: async () => ({}),
@@ -1901,13 +1909,24 @@ test("Antigravity cold-session warm-up runs once on cold turns with servers and 
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 500,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
-    originateImpl: async () => ({ threadId: "thread-fail", projectId: "proj-1", messageId: "m-warm", turnCommandId: "c-warm" }),
-    continueImpl: async (_client, params) => ({ threadId: params.threadId, projectId: "proj-1", messageId: "m-real", turnCommandId: "c-real" }),
+    originateImpl: async (_client, params) => {
+      failingDispatched.push({ op: "originate", message: params.message });
+      return { threadId: "thread-fail", projectId: "proj-1", messageId: "m-warm", turnCommandId: "c-warm" };
+    },
+    continueImpl: async (_client, params) => {
+      failingDispatched.push({ op: "continue", message: params.message });
+      return { threadId: params.threadId, projectId: "proj-1", messageId: params.messageId ?? "m-real", turnCommandId: params.turnCommandId ?? "c-real" };
+    },
   });
   failingAdapter.jackOrigin = ORIGIN;
-  const failRes = await failingAdapter.originate({ workspace, title: "Fail AG", message: "Real after failed warmup", ...antigravity, ...connectors([jack]) });
-  assert.equal(failRes.messageId, "m-real");
+  await assert.rejects(
+    failingAdapter.originate({ workspace, title: "Fail AG", message: "Real after failed warmup", ...antigravity, ...connectors([jack]) }),
+    /Antigravity session warm-up failed; try again/,
+  );
+  // 1 initial warm-up + 1 bounded recovery warm-up, NEVER dispatching the real user turn blind!
+  assert.deepEqual(failingDispatched.map((entry) => entry.message), [ANTIGRAVITY_WARMUP_PROMPT, ANTIGRAVITY_WARMUP_PROMPT]);
   assert.equal(failingAdapter.warmAntigravityThreads.has("thread-fail"), false);
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -1960,6 +1979,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 60,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     interruptOptions: { startWaitMs: 100, terminalWaitMs: 100, intervalMs: 10 },
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
@@ -2052,6 +2072,7 @@ test("B3 P0-1/P1-5: continue warm-up timeout uses lock-free interrupt (no deadlo
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 35,
     antigravityWarmupPollMs: 12,
+    requireAntigravityMcpDiscovery: false,
     interruptOptions: { startWaitMs: 100, terminalWaitMs: 100, intervalMs: 10 },
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
@@ -2131,6 +2152,7 @@ test("B3 P1-1/P2-4/P2-5: T3 V2 providerThread liveness, fail-closed missing sess
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
     originateImpl: async (_client, params) => {
       dispatched.push({ op: "originate", message: params.message, freshProviderContext: params.freshProviderContext });
@@ -2346,6 +2368,7 @@ test("Antigravity freshProviderContext warm-up receipt propagates on continue & 
       workspaceHome: home,
       antigravityWarmupTimeoutMs: 2_000,
       antigravityWarmupPollMs: 10,
+      requireAntigravityMcpDiscovery: false,
       prepareTalkWorkspaceImpl: value => ensureLocalTalkWorkspace(value, { home }),
       originateImpl: async (_client, params) => {
         seq += 1;
@@ -2718,6 +2741,7 @@ test("Slice 2: a busy Antigravity thread gets no warm-up, even when this pairer 
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 200,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
       if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
@@ -2777,6 +2801,7 @@ test("KRA-11298: Antigravity fresh warmup receipts survive mid-turn pairer resta
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 5,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
       if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
@@ -2953,6 +2978,7 @@ test("Wave 2: fresh Antigravity turn on a busy thread refuses immediately withou
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 200,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {
       if (prepareTalkWorkspace) await prepareTalkWorkspace(workspace, { restartIdleSession: async () => {} });
@@ -3070,6 +3096,7 @@ test("Wave 2: unresolved timed-out warm-up is tracked, blocks subsequent continu
     workspaceHome: home,
     antigravityWarmupTimeoutMs: 40,
     antigravityWarmupPollMs: 10,
+    requireAntigravityMcpDiscovery: false,
     interruptOptions: { startWaitMs: 60, terminalWaitMs: 60, totalBudgetMs: 120, intervalMs: 10 },
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: async (_client, params, { prepareTalkWorkspace } = {}) => {

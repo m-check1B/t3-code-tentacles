@@ -715,14 +715,21 @@ test("B3 P2-2: double token rotation (H1 -> H2 -> H3) during in-flight re-init a
   await initV2Entered;
 
   // Rotate AGAIN H2 -> H3 while initialize(v2) is in flight, then release initialize(v2).
+  // P0-6: The stale gen-2 request MUST be rejected (409) and NEVER inherit Turn B's (v3) credentials!
   proxy.setWorkspaceServers("/tmp/ws-p22", [
     { name: "jack", url: upstream.url, headers: { Authorization: "Bearer v3" } },
   ]);
   releaseInitV2();
 
   const callRes = await callPromise;
-  assert.equal(callRes.status, 200);
-  const body = await callRes.json();
+  assert.equal(callRes.status, 409);
+  assert.equal(upstreamCalls.some((c) => c.method === "tools/call" && c.auth === "Bearer v3"), false);
+  assert.equal(upstreamCalls.some((c) => c.method === "tools/call" && c.sid === null), false);
+
+  // A new request arriving under gen-3 cleanly re-initializes with v3 and converges without sid: null!
+  const callV3Res = await post({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "gen3-ok" } }, localSid);
+  assert.equal(callV3Res.status, 200);
+  const body = await callV3Res.json();
   assert.deepEqual(body.result, { auth: "Bearer v3", sid: "up-3" });
   // Must NEVER have fired tools/call with sid: null!
   assert.equal(upstreamCalls.some((c) => c.method === "tools/call" && c.sid === null), false);

@@ -22,7 +22,7 @@ import {
   retainedSelectionPin,
 } from "./model-selection.mjs";
 import { readOrchestrationSnapshot, requireFullThreadId, T3HttpError, T3AuthError } from "./t3-client.mjs";
-import { T3RpcRejectedError, T3V2UnsupportedError, V2_PROTOCOL } from "./t3-v2.mjs";
+import { isV2Thread, providerProcessState, T3RpcRejectedError, T3V2UnsupportedError, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import { classifyFailure } from "./failure-codes.mjs";
 import { enforceManagedPolicy, PolicyRefusedError } from "./managed-policy.mjs";
 
@@ -708,8 +708,17 @@ export async function observe(client, { now = Date.now(), staleTurnMs = STALE_TU
 
 // ── Dispatch + verify ───────────────────────────────────────────────────────
 
-async function getThreadIfProjected(client, threadId) {
-  try { return await client.thread(threadId); }
+async function getThreadIfProjected(client, threadId, { bounded = false } = {}) {
+  try {
+    if (bounded && typeof client.threadDetailBounded === "function" && client.protocolVersion === V2_PROTOCOL) {
+      const raw = await client.threadDetailBounded(threadId, { maxUserTurns: 1 });
+      if (raw && typeof raw === "object" && raw.projection) {
+        return threadDetailToV1(raw, threadId);
+      }
+      return raw;
+    }
+    return await client.thread(threadId);
+  }
   catch (error) { if (error instanceof T3HttpError && error.status === 404) return null; throw error; }
 }
 
@@ -819,16 +828,23 @@ export async function waitForMessageProjection(client, threadId, messageId, { ti
   throw new Error(`Timed out waiting for message ${messageId} in thread ${threadId}`);
 }
 
-export async function waitForRestartableSession(client, threadId, { timeoutMs = 15_000, intervalMs = 100 } = {}) {
+export async function waitForRestartableSession(client, threadId, { timeoutMs = 15_000, intervalMs = 100, requireProviderStopped = false } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const detail = await getThreadIfProjected(client, threadId);
-    const status = detail?.thread?.session?.status ?? null;
+    const detail = await getThreadIfProjected(client, threadId, { bounded: requireProviderStopped });
+    const thread = detail?.thread ?? null;
+    const status = thread?.session?.status ?? null;
     // T3 may retain a failed provider session as `error` after acknowledging
     // thread.session.stop. That state has no active turn and is safe to replace
     // with the next turn; requiring a synthetic `stopped` projection makes a
     // fail-closed thread impossible to continue.
-    if (detail && (status === null || status === "stopped" || status === "error")) return detail;
+    if (detail && (status === null || status === "stopped" || status === "error")) {
+      if (!requireProviderStopped || !isV2Thread(thread)) return detail;
+      // P1-22: On T3 V2, a completed/idle run maps to session.status === "stopped"
+      // while the provider process (providerThreads) may still be live ("idle"/"active").
+      // Require positive confirmation that the provider process exited.
+      if (providerProcessState(thread) === "stopped") return detail;
+    }
     await delay(intervalMs);
   }
   throw new Error(`Timed out waiting for T3 projection: restartable session in thread ${threadId}`);

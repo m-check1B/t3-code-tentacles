@@ -65,7 +65,7 @@ import {
   applyAntigravityState,
   warmupAntigravityIfUnchecked,
 } from "./antigravity.mjs";
-import { nativeDeliveryAck, T3RpcRejectedError, V2_PROTOCOL } from "./t3-v2.mjs";
+import { isV2Thread, nativeDeliveryAck, providerProcessState, T3RpcRejectedError, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import { DELIVERY_INTENT_UNSUPPORTED, STEER_NOT_READY, STEER_UNSUPPORTED, TURN_ALREADY_FINISHED } from "./refusal-codes.mjs";
 import { enforceManagedPolicy, isDriverAllowed, managedPolicyReport, policySummary } from "./managed-policy.mjs";
 
@@ -783,25 +783,45 @@ export async function startThread(client, { projectId, title, message, instanceI
 
 // shortcut: T3 has no conditional stop, so a turn the owner starts in the T3 window
 // between this read and the stop is cut; Bot Talks are not driven from T3's UI.
-async function restartIdleSession(client, threadId, turnCommandId) {
-  let session = null;
-  if (typeof client.threadShell === "function" && client.protocolVersion === V2_PROTOCOL) {
+export async function restartIdleSession(client, threadId, turnCommandId) {
+  let isV2 = client.protocolVersion === V2_PROTOCOL;
+  if (!isV2 && typeof client.protocol === "function") {
+    try { isV2 = await client.protocol() === V2_PROTOCOL; } catch { isV2 = false; }
+  }
+  let thread = null;
+  if (isV2 && typeof client.threadDetailBounded === "function") {
     try {
-      const shellThread = await client.threadShell(threadId, { fresh: true });
-      if (shellThread) session = shellThread.session;
+      const raw = await client.threadDetailBounded(threadId, { maxUserTurns: 1 });
+      if (raw && typeof raw === "object" && raw.projection) {
+        thread = threadDetailToV1(raw, threadId).thread;
+      } else if (raw?.thread) {
+        thread = raw.thread;
+      }
     } catch { /* fall back to full thread read */ }
   }
-  if (session === null) {
-    session = (await waitForThread(client, threadId)).thread.session;
+  if (thread === null) {
+    thread = (await waitForThread(client, threadId)).thread;
   }
+  const session = thread?.session ?? null;
   const status = session?.status ?? null;
-  if (status === null || status === "stopped" || status === "error") return;
   // Never cut a running turn; refused at once so the relay hears it in time.
-  if (session.activeTurnId != null || status === "running" || status === "starting") {
+  if (session?.activeTurnId != null || status === "running" || status === "starting") {
     throw new Error("This Talk is still answering. Its tools change once it finishes; try again then.");
   }
+  // P1-22: On T3 V2, a completed/idle run maps to session.status === "stopped"
+  // even when the underlying provider process (Claude Agent, Codex, Antigravity)
+  // is still alive in RAM (providerThreads status === "idle"). Consult provider-thread
+  // state and only skip thread.session.stop when the provider process is confirmed stopped.
+  const procState = providerProcessState(thread);
+  if (procState === "stopped") {
+    return { restarted: false, reason: "already_stopped" };
+  }
   await client.dispatch(threadSessionStop({ threadId, commandId: `connectors:${turnCommandId}` }));
-  await waitForRestartableSession(client, threadId, { timeoutMs: 5_000 });
+  await waitForRestartableSession(client, threadId, {
+    timeoutMs: 5_000,
+    requireProviderStopped: isV2 || isV2Thread(thread),
+  });
+  return { restarted: true, reason: "stopped_live_session" };
 }
 
 // Slice 2: how a continue joins a busy thread. "auto" lets T3 decide (the

@@ -7,7 +7,7 @@ import {
   REMOTE_WORKSPACE_REFUSAL,
 } from "./local-talk-workspace.mjs";
 import { BOT_CONNECTOR_REFUSALS } from "./bot-connector-refusals.mjs";
-import { admitBotConnectors, BOT_CONNECTOR_CAPABILITIES, BOT_CONNECTOR_PARAM_KEYS, botConnectorProviders, checkBotConnectorPaths, checkCodexAncestorLayers, codexHomeAllowed, checkCodexLaunchArgs, checkCodexServerNames, codexOuterFiles, commitCodexTrust, readT3ServiceEnv, connectorsNeedRestart, GROK_TRUST_MARKER, grokHomeFor, planGrokTrust, planGrokUntrust, pinnedJackOrigin, planCodexTrust, requireBotWorkspace, writeBotConnectors, writePrivate } from "./bot-connectors.mjs";
+import { admitBotConnectors, BOT_CONNECTOR_CAPABILITIES, BOT_CONNECTOR_PARAM_KEYS, botConnectorProviders, checkBotConnectorPaths, checkCodexAncestorLayers, codexHomeAllowed, checkCodexLaunchArgs, checkCodexServerNames, codexOuterFiles, commitCodexTrust, readT3ServiceEnv, connectorsNeedRestart, GROK_TRUST_MARKER, grokHomeFor, JACK_SERVER_NAME, planGrokTrust, planGrokUntrust, pinnedJackOrigin, planCodexTrust, requireBotWorkspace, writeBotConnectors, writePrivate } from "./bot-connectors.mjs";
 import { privateModeOk } from "./platform.mjs";
 import { threadEvents, threadArtifact, readThreadJournal } from "./thread-events.mjs";
 import { getSubstrateCaps, listSubstrateCaps } from "./harness-surface.mjs";
@@ -19,22 +19,22 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { continueThread, doctor, labVersion, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
 import { requireFreshFlags, requireFreshProviderContext } from "./fresh-provider-context.mjs";
-import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus } from "./orchestrate.mjs";
+import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus, threadSessionStop } from "./orchestrate.mjs";
 import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
-import { nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, providerProcessState, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
   writePairPresence,
 } from "./pair-state.mjs";
 import { boundDoctorInventories, withoutDoctorInventories } from "./inventory-budget.mjs";
-import { ANTIGRAVITY_WARMUP_PROMPT, antigravityRealTurnIds, antigravityWarmupKey } from "./antigravity.mjs";
+import { ANTIGRAVITY_WARMUP_PROMPT, antigravityContinueWarmupIds, antigravityRealTurnIds, antigravityWarmupKey } from "./antigravity.mjs";
 import { defaultAdoptedThreadsFile, isAdoptedThread } from "./adopted-threads.mjs";
 import { createAntigravityMcpProxy } from "./antigravity-mcp-proxy.mjs";
-import { createThreadLock, TurnInterrupter } from "./turn-interrupt.mjs";
+import { createThreadLock, requireInterruptParams, TurnInterrupter } from "./turn-interrupt.mjs";
 import { boundForPublish, MAX_PUBLISH_BYTES } from "./capabilities.mjs";
 
 export { ANTIGRAVITY_WARMUP_PROMPT };
@@ -59,8 +59,13 @@ const MAX_SCOPED_THREAD_WORKSPACES = 2048;
 const MAX_UNRESOLVED_WARMUPS = 256;
 const MAX_DISPATCHED_CONTINUES = 512;
 const MAX_PENDING_TURN_IDENTITIES = 256;
+const MAX_TURN_GENERATIONS = 512;
+const DEFAULT_ANTIGRAVITY_IDLE_TTL_MS = 90_000;
+const DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS = 4_000;
 const FRESH_TURN_BUSY_REFUSAL = "Thread already has an active turn; wait for it to finish or stop it before starting a fresh turn";
 const UNRESOLVED_WARMUP_REFUSAL = "Previous Antigravity session warm-up is still active; wait for it to finish or stop it before starting another turn";
+const ANTIGRAVITY_WARMUP_FAILED_REFUSAL = "Antigravity session warm-up failed; try again";
+const ANTIGRAVITY_DISCOVERY_MISSING_REFUSAL = "Antigravity Jack tools were not discovered during warm-up; try again";
 
 function digestMessage(text) {
   return createHash("sha256").update(typeof text === "string" ? text : "").digest("hex");
@@ -478,6 +483,9 @@ export class LoopbackRuntimeAdapter {
     antigravityProxy = createAntigravityMcpProxy(),
     antigravityWarmupTimeoutMs = 24_000,
     antigravityWarmupPollMs = 500,
+    antigravityIdleTtlMs = DEFAULT_ANTIGRAVITY_IDLE_TTL_MS,
+    antigravityDiscoveryWaitMs = DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS,
+    requireAntigravityMcpDiscovery = true,
     projectRootsTtlMs = 300_000,
     now = Date.now,
   }) {
@@ -529,6 +537,9 @@ export class LoopbackRuntimeAdapter {
     this.antigravityProxy = antigravityProxy;
     this.antigravityWarmupTimeoutMs = antigravityWarmupTimeoutMs;
     this.antigravityWarmupPollMs = antigravityWarmupPollMs;
+    this.antigravityIdleTtlMs = antigravityIdleTtlMs;
+    this.antigravityDiscoveryWaitMs = antigravityDiscoveryWaitMs;
+    this.requireAntigravityMcpDiscovery = requireAntigravityMcpDiscovery !== false;
     this.projectRootsTtlMs = projectRootsTtlMs;
     this.now = now;
     // Short-TTL projectId -> workspaceRoot cache + single-flight shell refresh so
@@ -545,8 +556,13 @@ export class LoopbackRuntimeAdapter {
     // Tracks threadIds whose live antigravity acp session has already completed Turn 1
     // with `.agents/plugins/jack-tools` configured, so warm-up runs once per cold session.
     this.warmAntigravityThreads = new Set();
-    // Active warm-up AbortControllers per threadId so user Stop cancels warm-up cleanly.
+    this.warmAntigravityMeta = new Map();
+    // Active warm-up records per threadId with target turn identity so user Stop
+    // only cancels the matching turn's warm-up (P1-24).
     this.activeWarmups = new Map();
+    // Bounded LRU map of `${threadId}\0${messageId}\0${turnCommandId}` -> { workspace, generation }
+    // so Stop and turn exit revoke the exact Antigravity proxy generation (P0-6).
+    this.turnGenerations = new Map();
     // Bounded FIFO map of threadId -> { threadId, messageId, turnCommandId } for timed-out
     // warm-ups whose interrupt did not confirm terminal; resolved under withThreadLock before
     // the next continue() on that thread.
@@ -870,55 +886,102 @@ export class LoopbackRuntimeAdapter {
     return false;
   }
 
-  isAntigravityCold(threadId, thread = null, { restarted = false } = {}) {
+  markAntigravityWarm(threadId, { workspace = null, generation = null } = {}) {
+    if (typeof threadId !== "string" || !threadId) return;
+    this.warmAntigravityThreads.add(threadId);
+    this.warmAntigravityMeta.set(threadId, {
+      warmedAt: this.now(),
+      workspace: typeof workspace === "string" && workspace ? workspace : null,
+      generation: typeof generation === "number" ? generation : null,
+    });
+  }
+
+  clearAntigravityWarm(threadId) {
+    if (typeof threadId !== "string" || !threadId) return;
+    this.warmAntigravityThreads.delete(threadId);
+    this.warmAntigravityMeta.delete(threadId);
+  }
+
+  recordTurnGeneration(threadId, messageId, turnCommandId, workspace, generation) {
+    const key = freshWarmupReceiptKey(threadId, messageId, turnCommandId);
+    if (!key || typeof workspace !== "string" || !workspace || typeof generation !== "number") return;
+    if (this.turnGenerations.has(key)) this.turnGenerations.delete(key);
+    this.turnGenerations.set(key, Object.freeze({ workspace, generation }));
+    while (this.turnGenerations.size > MAX_TURN_GENERATIONS) {
+      const oldestKey = this.turnGenerations.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.turnGenerations.delete(oldestKey);
+    }
+  }
+
+  requiredDiscoveryServer(servers) {
+    if (!Array.isArray(servers) || servers.length === 0) return null;
+    if (servers.some((server) => server?.name === JACK_SERVER_NAME)) return JACK_SERVER_NAME;
+    return typeof servers[0]?.name === "string" && servers[0].name ? servers[0].name : null;
+  }
+
+  isAntigravityCold(threadId, thread = null, { restarted = false, workspace = null, requiredServerName = null } = {}) {
     if (restarted || typeof threadId !== "string" || !threadId) {
-      if (typeof threadId === "string" && threadId) this.warmAntigravityThreads.delete(threadId);
+      this.clearAntigravityWarm(threadId);
       return true;
     }
     // Fail closed: require positive confirmation that a live Antigravity session exists.
     if (!isRecord(thread) || !isRecord(thread.session)) {
-      this.warmAntigravityThreads.delete(threadId);
+      this.clearAntigravityWarm(threadId);
       return true;
     }
     const session = thread.session;
     const providerId = session.providerInstanceId ?? thread.modelSelection?.instanceId ?? null;
     if (providerId !== "antigravity") {
-      this.warmAntigravityThreads.delete(threadId);
+      this.clearAntigravityWarm(threadId);
       return true;
     }
-    // T3 V2 maps idle completed runs to session.status === "stopped", so check live providerThreads / providerThreadStatus.
-    // Across Desktop/pairer restarts, trust positive V2 confirmation of a live antigravity providerThread when not restarted.
-    const isV2 = thread.orchestrationProtocol === 2
-      || Array.isArray(thread.providerThreads)
-      || typeof session.providerThreadStatus === "string";
-    if (isV2) {
-      const hasV2ProviderSignal = Array.isArray(thread.providerThreads)
-        || typeof session.providerThreadStatus === "string";
-      if (hasV2ProviderSignal) {
-        const liveV2 = Array.isArray(thread.providerThreads)
-          ? thread.providerThreads.some((entry) => isRecord(entry)
-            && (!entry.providerInstanceId || entry.providerInstanceId === "antigravity")
-            && (entry.status === "idle" || entry.status === "active"))
-          : (session.providerThreadStatus === "idle" || session.providerThreadStatus === "active");
-        if (liveV2) {
-          this.warmAntigravityThreads.add(threadId);
-          return false;
-        }
-        this.warmAntigravityThreads.delete(threadId);
+    // P1-21 (KRA-11503): `agy acp` idles out in the background (~2-3 min).
+    // Once idle past antigravityIdleTtlMs (default 90s), treat as cold so we
+    // re-warm and prove fresh MCP discovery before dispatching the real prompt.
+    const meta = this.warmAntigravityMeta.get(threadId) ?? null;
+    if (meta && Number.isFinite(this.antigravityIdleTtlMs) && this.antigravityIdleTtlMs >= 0
+      && (this.now() - meta.warmedAt) > this.antigravityIdleTtlMs) {
+      this.clearAntigravityWarm(threadId);
+      return true;
+    }
+    // P1-21: When Jack MCP tools are required, require observed inbound discovery
+    // (initialize / tools/list) on the current loopback proxy instance.
+    if (requiredServerName && this.requireAntigravityMcpDiscovery
+      && typeof this.antigravityProxy?.hasObservedDiscovery === "function") {
+      const ws = workspace ?? meta?.workspace ?? (typeof thread.worktreePath === "string" ? thread.worktreePath : null);
+      if (!ws || !this.antigravityProxy.hasObservedDiscovery(ws, { serverName: requiredServerName })) {
+        this.clearAntigravityWarm(threadId);
         return true;
       }
+    }
+    const procState = providerProcessState(thread);
+    if (procState === "stopped") {
+      this.clearAntigravityWarm(threadId);
+      return true;
+    }
+    if (isV2Thread(thread)) {
+      if (procState === "live") {
+        if (this.warmAntigravityThreads.has(threadId)) {
+          return false;
+        }
+        // Only trust a live V2 providerThread without prior in-process warm state when
+        // discovery was either proven on this proxy (checked above) or not required.
+        this.markAntigravityWarm(threadId, { workspace: workspace ?? thread.worktreePath ?? null });
+        return false;
+      }
       // Shell-only V2 summaries omit providerThreads; trust in-process warm state
-      // unless the session errored or was explicitly restarted.
+      // only while within idle TTL, discovery verified above, and not errored.
       if (this.warmAntigravityThreads.has(threadId) && session.status !== "error") {
         return false;
       }
-      this.warmAntigravityThreads.delete(threadId);
+      this.clearAntigravityWarm(threadId);
       return true;
     }
     // T3 V1 has no live providerThreads signal: require prior in-process warm-up plus live session state.
     if (!this.warmAntigravityThreads.has(threadId)) return true;
     if (["ready", "idle", "running"].includes(session.status)) return false;
-    this.warmAntigravityThreads.delete(threadId);
+    this.clearAntigravityWarm(threadId);
     return true;
   }
 
@@ -960,10 +1023,16 @@ export class LoopbackRuntimeAdapter {
     return fromDisk;
   }
 
-  async waitForAntigravityWarmup(turn, { signal, requireFreshReceipt = false } = {}) {
+  async waitForAntigravityWarmup(turn, {
+    signal,
+    requireFreshReceipt = false,
+    workspace = null,
+    requiredServerName = null,
+    minDiscoveryGeneration = null,
+  } = {}) {
     if (!isRecord(turn) || typeof turn.threadId !== "string" || !turn.threadId) {
       if (requireFreshReceipt) throw new Error("Antigravity warm-up did not establish fresh provider context");
-      return { warmed: false, freshProof: null };
+      return { warmed: false, discoveryObserved: false, freshProof: null };
     }
     const hasTuple = typeof turn.messageId === "string" && turn.messageId !== ""
       && typeof turn.turnCommandId === "string" && turn.turnCommandId !== "";
@@ -972,9 +1041,28 @@ export class LoopbackRuntimeAdapter {
     if (requireFreshReceipt && !canTurnResult) {
       throw new Error("Antigravity warm-up did not establish fresh provider context");
     }
-    if (!canTurnResult && !canReadThread) return { warmed: true, freshProof: null };
-
     const deadline = Date.now() + this.antigravityWarmupTimeoutMs;
+    const verifyDiscovery = async (discoveryDeadline = deadline) => {
+      if (!requiredServerName
+        || !this.requireAntigravityMcpDiscovery
+        || !workspace
+        || typeof this.antigravityProxy?.waitForDiscovery !== "function") {
+        return true;
+      }
+      const remaining = Math.max(0, discoveryDeadline - Date.now());
+      const waitMs = Math.min(this.antigravityDiscoveryWaitMs, remaining);
+      return await this.antigravityProxy.waitForDiscovery(workspace, {
+        serverName: requiredServerName,
+        minGeneration: minDiscoveryGeneration,
+        timeoutMs: waitMs,
+        signal,
+      });
+    };
+    if (!canTurnResult && !canReadThread) {
+      const discoveryObserved = await verifyDiscovery(deadline);
+      if (signal?.aborted) throw new Error("Antigravity session warm-up cancelled");
+      return { warmed: discoveryObserved, discoveryObserved, freshProof: null };
+    }
     const sleep = async (ms) => {
       if (signal?.aborted) return;
       try { await delay(ms, undefined, { signal }); } catch {}
@@ -1098,8 +1186,11 @@ export class LoopbackRuntimeAdapter {
         if (!verifiedFresh) {
           throw new Error("Antigravity warm-up did not establish fresh provider context");
         }
+        const discoveryObserved = await verifyDiscovery(idleDeadline);
+        if (signal?.aborted) return null;
         return {
-          warmed: true,
+          warmed: discoveryObserved,
+          discoveryObserved,
           freshProof: Object.freeze({
             warmupTurnCommandId: turn.turnCommandId,
             warmupTurnId: result.turnId,
@@ -1107,7 +1198,12 @@ export class LoopbackRuntimeAdapter {
           }),
         };
       }
-      return { warmed: result.state === "succeeded", freshProof: null };
+      if (result.state !== "succeeded") {
+        return { warmed: false, discoveryObserved: null, freshProof: null };
+      }
+      const discoveryObserved = await verifyDiscovery(idleDeadline);
+      if (signal?.aborted) return null;
+      return { warmed: discoveryObserved, discoveryObserved, freshProof: null };
     };
 
     while (!signal?.aborted && Date.now() < deadline) {
@@ -1129,12 +1225,22 @@ export class LoopbackRuntimeAdapter {
         if (response !== null) {
           const thread = response?.thread ?? response;
           if (!Array.isArray(thread?.messages)) {
-            if (sessionIsIdle(thread)) return { warmed: true, freshProof: null };
+            if (sessionIsIdle(thread)) {
+              const discoveryObserved = await verifyDiscovery(deadline);
+              if (signal?.aborted) break;
+              return { warmed: discoveryObserved, discoveryObserved, freshProof: null };
+            }
           } else {
             const index = hasTuple ? thread.messages.findIndex((entry) => entry?.id === turn.messageId) : -1;
             const reply = index >= 0 ? thread.messages.slice(index + 1).find((entry) => entry?.role === "assistant") : undefined;
-            if (reply && sessionIsIdle(thread)) return { warmed: true, freshProof: null };
-            if (thread?.session?.status === "error" && sessionIsIdle(thread)) return { warmed: false, freshProof: null };
+            if (reply && sessionIsIdle(thread)) {
+              const discoveryObserved = await verifyDiscovery(deadline);
+              if (signal?.aborted) break;
+              return { warmed: discoveryObserved, discoveryObserved, freshProof: null };
+            }
+            if (thread?.session?.status === "error" && sessionIsIdle(thread)) {
+              return { warmed: false, discoveryObserved: null, freshProof: null };
+            }
           }
         }
       }
@@ -1165,9 +1271,31 @@ export class LoopbackRuntimeAdapter {
     throw new Error("Antigravity session warm-up timed out");
   }
 
-  async originateWarmAntigravity(admitted) {
+  async stopAntigravitySessionForRecovery(threadId, commandSeed, restartIdleSession = null) {
+    if (typeof restartIdleSession === "function") {
+      try {
+        await restartIdleSession();
+        return true;
+      } catch { /* fall through to direct session stop */ }
+    }
+    if (typeof this.client?.dispatch === "function") {
+      try {
+        await this.client.dispatch(threadSessionStop({
+          threadId,
+          commandId: `antigravity-recovery:${commandSeed}`,
+        }));
+        return true;
+      } catch { /* best-effort recovery stop */ }
+    }
+    return false;
+  }
+
+  async originateWarmAntigravity(admitted, { servers } = {}) {
     const needsFresh = admitted.freshProviderContext === true;
+    const requiredServerName = this.requiredDiscoveryServer(servers);
+    let activeGeneration = this.antigravityProxy?.generationFor?.(admitted.workspace) ?? null;
     const warmupKey = typeof admitted.idempotencyKey === "string" ? antigravityWarmupKey(admitted.idempotencyKey) : undefined;
+    const deterministicIds = typeof admitted.idempotencyKey === "string" ? antigravityRealTurnIds(admitted.idempotencyKey) : {};
     const warmup = await this.originateImpl(this.client, {
       ...admitted,
       message: ANTIGRAVITY_WARMUP_PROMPT,
@@ -1179,21 +1307,92 @@ export class LoopbackRuntimeAdapter {
     }
     this.rememberScopedThreadWorkspace(warmup.threadId, admitted.workspace);
     const controller = new AbortController();
-    this.activeWarmups.set(warmup.threadId, controller);
+    const warmupEntry = {
+      controller,
+      threadId: warmup.threadId,
+      messageId: deterministicIds.messageId ?? null,
+      turnCommandId: deterministicIds.turnCommandId ?? null,
+      warmupMessageId: typeof warmup.messageId === "string" ? warmup.messageId : null,
+      warmupTurnCommandId: typeof warmup.turnCommandId === "string" ? warmup.turnCommandId : null,
+      workspace: admitted.workspace,
+      generation: activeGeneration,
+      abortedByStop: false,
+    };
+    this.activeWarmups.set(warmup.threadId, warmupEntry);
     let warmed = false;
+    let discoveryObserved = false;
     let freshProof = null;
     try {
-      ({ warmed, freshProof } = await this.waitForAntigravityWarmup(warmup, {
+      ({ warmed, discoveryObserved, freshProof } = await this.waitForAntigravityWarmup(warmup, {
         signal: controller.signal,
         requireFreshReceipt: needsFresh,
+        workspace: admitted.workspace,
+        requiredServerName,
+        minDiscoveryGeneration: activeGeneration,
       }));
+      // P1-23: If warm-up failed OR Jack MCP discovery was not observed, perform at most
+      // ONE bounded recovery attempt (stop session + retry warm-up), then fail closed.
+      if (!warmed && !controller.signal.aborted && !warmupEntry.abortedByStop) {
+        const recoveryIds = typeof admitted.idempotencyKey === "string"
+          ? antigravityContinueWarmupIds({
+            threadId: warmup.threadId,
+            messageId: deterministicIds.messageId ?? "",
+            turnCommandId: deterministicIds.turnCommandId ?? "",
+            attempt: 1,
+          })
+          : { turnCommandId: randomUUID(), messageId: randomUUID() };
+        await this.stopAntigravitySessionForRecovery(warmup.threadId, recoveryIds.turnCommandId);
+        if (servers?.length > 0 && typeof this.antigravityProxy?.setWorkspaceServers === "function" && this.antigravityProxy.port) {
+          this.antigravityProxy.setWorkspaceServers(admitted.workspace, servers);
+          activeGeneration = this.antigravityProxy.generationFor(admitted.workspace);
+          warmupEntry.generation = activeGeneration;
+        }
+        warmupEntry.warmupMessageId = recoveryIds.messageId;
+        warmupEntry.warmupTurnCommandId = recoveryIds.turnCommandId;
+        const recoveryTurn = await this.continueImpl(this.client, {
+          threadId: warmup.threadId,
+          message: ANTIGRAVITY_WARMUP_PROMPT,
+          instanceId: admitted.instanceId,
+          ...(admitted.model !== undefined ? { model: admitted.model } : {}),
+          ...(admitted.options !== undefined ? { options: admitted.options } : {}),
+          ...(admitted.budget !== undefined ? { budget: admitted.budget } : {}),
+          runtimeMode: admitted.runtimeMode,
+          ...(needsFresh ? { freshProviderContext: true } : {}),
+          ...recoveryIds,
+        }, {
+          prepareTalkWorkspace: async () => false,
+          prefetchedWorkspace: admitted.workspace,
+        });
+        const recoveryOutcome = await this.waitForAntigravityWarmup(
+          { threadId: warmup.threadId, ...(isRecord(recoveryTurn) ? recoveryTurn : {}) },
+          {
+            signal: controller.signal,
+            requireFreshReceipt: needsFresh,
+            workspace: admitted.workspace,
+            requiredServerName,
+            minDiscoveryGeneration: activeGeneration,
+          },
+        );
+        warmed = recoveryOutcome.warmed;
+        discoveryObserved = recoveryOutcome.discoveryObserved;
+        if (recoveryOutcome.freshProof) freshProof = recoveryOutcome.freshProof;
+      }
     } finally {
-      if (this.activeWarmups.get(warmup.threadId) === controller) {
+      if (this.activeWarmups.get(warmup.threadId) === warmupEntry) {
         this.activeWarmups.delete(warmup.threadId);
       }
     }
-    if (warmed) this.warmAntigravityThreads.add(warmup.threadId);
-    const deterministicIds = typeof admitted.idempotencyKey === "string" ? antigravityRealTurnIds(admitted.idempotencyKey) : {};
+    if (warmupEntry.abortedByStop || controller.signal.aborted) {
+      throw new Error("Antigravity session warm-up cancelled");
+    }
+    if (!warmed) {
+      this.clearAntigravityWarm(warmup.threadId);
+      if (activeGeneration !== null) {
+        this.antigravityProxy?.revokeGeneration?.(admitted.workspace, activeGeneration);
+      }
+      throw new Error(discoveryObserved === false ? ANTIGRAVITY_DISCOVERY_MISSING_REFUSAL : ANTIGRAVITY_WARMUP_FAILED_REFUSAL);
+    }
+    this.markAntigravityWarm(warmup.threadId, { workspace: admitted.workspace, generation: activeGeneration });
     if (needsFresh && freshProof && deterministicIds.messageId && deterministicIds.turnCommandId) {
       this.recordFreshAntigravityWarmupReceipt(
         warmup.threadId,
@@ -1218,6 +1417,15 @@ export class LoopbackRuntimeAdapter {
       prepareTalkWorkspace: async () => false,
       prefetchedWorkspace: admitted.workspace,
     });
+    if (isRecord(realResult) && activeGeneration !== null) {
+      this.recordTurnGeneration(
+        warmup.threadId,
+        realResult.messageId ?? deterministicIds.messageId,
+        realResult.turnCommandId ?? deterministicIds.turnCommandId,
+        admitted.workspace,
+        activeGeneration,
+      );
+    }
     if (needsFresh && freshProof && isRecord(realResult)) {
       this.recordFreshAntigravityWarmupReceipt(
         warmup.threadId,
@@ -1240,7 +1448,7 @@ export class LoopbackRuntimeAdapter {
       // A new thread starts a new lab session, so no restart is needed here.
       await this.writeConnectors(admitted.workspace, { servers, scope, instanceId: admitted.instanceId });
       const result = admitted.instanceId === "antigravity" && servers?.length > 0
-        ? await this.originateWarmAntigravity(admitted)
+        ? await this.originateWarmAntigravity(admitted, { servers })
         : await this.originateImpl(this.client, admitted);
       if (isRecord(result) && typeof result.threadId === "string") {
         this.rememberScopedThreadWorkspace(result.threadId, admitted.workspace);
@@ -1303,8 +1511,14 @@ export class LoopbackRuntimeAdapter {
     const antigravity = instanceId === "antigravity" && botConnectorProviders().includes("antigravity");
     if (servers !== undefined && prepared === true) checkBotConnectorPaths(workspace, { opencode, cursor, antigravity });
     if (antigravity && servers?.length > 0) await this.antigravityProxy.ensureStarted();
-    if (restartIdleSession && connectorsNeedRestart(workspace, servers, { instanceId, antigravityProxy: this.antigravityProxy })) await restartIdleSession();
-    const written = writeBotConnectors(workspace, prepared, servers, { codexTrust, opencode, cursor, antigravity, antigravityProxy: this.antigravityProxy });
+    if (restartIdleSession && connectorsNeedRestart(workspace, servers, { instanceId, antigravityProxy: this.antigravityProxy })) {
+      const verdict = await restartIdleSession();
+      // P1-22: If a structured verdict explicitly reports a refusal/non-stopped state, fail closed.
+      if (isRecord(verdict) && verdict.restarted === false && verdict.reason !== "already_stopped") {
+        throw new Error("This Talk is still answering. Its tools change once it finishes; try again then.");
+      }
+    }
+    const written = writeBotConnectors(workspace, prepared, servers, { instanceId, codexTrust, opencode, cursor, antigravity, antigravityProxy: this.antigravityProxy });
     // The marker records the table Tentacles itself added, so only that one is ever removed.
     // It also names the Grok home written to, so a later GROK_HOME change cannot strand the table.
     if (instanceId === "grok" && codexTrust && servers?.length) writePrivate(marker, `${codexTrust.decidedAt}\n${path.dirname(codexTrust.file)}\n`);
@@ -1408,14 +1622,29 @@ export class LoopbackRuntimeAdapter {
         ? (({ freshProviderContext: _ignored, ...rest }) => rest)(input)
         : input;
       let warmupFreshProof = null;
+      let activeWorkspaceForGen = scoped.workspace;
+      let activeProxyGeneration = null;
       const res = await this.continueImpl(this.client, continueInput, {
         prepareTalkWorkspace: async (workspace, { restartIdleSession } = {}) => {
-          let restarted = false;
+          activeWorkspaceForGen = workspace;
+          let restartVerdict = { restarted: false, reason: "not_needed" };
           const trackedRestart = restartIdleSession
             ? async () => {
-              await restartIdleSession();
-              restarted = true;
-              this.warmAntigravityThreads.delete(input.threadId);
+              const verdict = await restartIdleSession();
+              if (isRecord(verdict) && typeof verdict.restarted === "boolean") {
+                restartVerdict = {
+                  restarted: verdict.restarted,
+                  reason: typeof verdict.reason === "string"
+                    ? verdict.reason
+                    : (verdict.restarted ? "stopped_live_session" : "already_stopped"),
+                };
+              } else {
+                restartVerdict = { restarted: true, reason: "stopped_live_session" };
+              }
+              if (restartVerdict.restarted || restartVerdict.reason === "already_stopped") {
+                this.clearAntigravityWarm(input.threadId);
+              }
+              return restartVerdict;
             }
             : undefined;
           const written = await this.writeConnectors(workspace, {
@@ -1426,62 +1655,182 @@ export class LoopbackRuntimeAdapter {
           });
           if (effectiveInstanceId !== "antigravity" || !servers?.length) {
             if (effectiveInstanceId !== "antigravity" || servers !== undefined) {
-              this.warmAntigravityThreads.delete(input.threadId);
+              this.clearAntigravityWarm(input.threadId);
             }
             return written;
           }
+          const requiredServerName = this.requiredDiscoveryServer(servers);
+          activeProxyGeneration = this.antigravityProxy?.generationFor?.(workspace) ?? null;
           // Never queue a synthetic warm-up onto a busy thread: a running turn owns
           // the session (steers don't set freshProviderContext so moveFreshToWarmup is false).
           const busy = threadHasActiveTurn(scoped.thread);
           if (moveFreshToWarmup && busy) {
             throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
           }
-          let cold = !busy && this.isAntigravityCold(input.threadId, scoped.thread, { restarted });
-          if (!moveFreshToWarmup && cold && !restarted && scoped.fromShell) {
+          const sessionStopped = restartVerdict.restarted || restartVerdict.reason === "already_stopped";
+          let cold = !busy && this.isAntigravityCold(input.threadId, scoped.thread, {
+            restarted: sessionStopped,
+            workspace,
+            requiredServerName,
+          });
+          if (!moveFreshToWarmup && cold && !sessionStopped && scoped.fromShell) {
             // Shell summaries omit providerThreads; on the first Antigravity turn with
             // connectors after a pairer restart, verify live providerThreads once before
             // paying for a synthetic warm-up turn.
             try {
               const full = await this.readScopedThread(input.threadId, { preferShell: false });
               scoped = full;
-              cold = !threadHasActiveTurn(scoped.thread) && this.isAntigravityCold(input.threadId, scoped.thread, { restarted });
+              cold = !threadHasActiveTurn(scoped.thread) && this.isAntigravityCold(input.threadId, scoped.thread, {
+                restarted: sessionStopped,
+                workspace,
+                requiredServerName,
+              });
             } catch {
               // Keep fail-closed cold = true if the full read fails.
             }
           }
           if (moveFreshToWarmup || cold) {
-            this.warmAntigravityThreads.delete(input.threadId);
-            const warmupParams = {
-              threadId: input.threadId,
-              message: ANTIGRAVITY_WARMUP_PROMPT,
-              instanceId: effectiveInstanceId,
-              ...(input.model !== undefined ? { model: input.model } : {}),
-              ...(input.options !== undefined ? { options: input.options } : {}),
-              ...(input.budget !== undefined ? { budget: input.budget } : {}),
-              runtimeMode: input.runtimeMode,
-              ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),
-              turnCommandId: randomUUID(),
-              messageId: randomUUID(),
-            };
+            this.clearAntigravityWarm(input.threadId);
+            const hasRealIdentity = (typeof input.messageId === "string" && input.messageId !== "")
+              || (typeof input.turnCommandId === "string" && input.turnCommandId !== "");
+            // P1-25: Derive continuation warm-up IDs deterministically from the real operation identity.
+            const makeWarmupIds = (attempt) => (hasRealIdentity
+              ? antigravityContinueWarmupIds({
+                threadId: input.threadId,
+                messageId: input.messageId ?? "",
+                turnCommandId: input.turnCommandId ?? "",
+                attempt,
+              })
+              : { turnCommandId: randomUUID(), messageId: randomUUID() });
+            const attempt0Ids = makeWarmupIds(0);
             const controller = new AbortController();
-            this.activeWarmups.set(input.threadId, controller);
+            const warmupEntry = {
+              controller,
+              threadId: input.threadId,
+              messageId: typeof input.messageId === "string" && input.messageId ? input.messageId : null,
+              turnCommandId: typeof input.turnCommandId === "string" && input.turnCommandId ? input.turnCommandId : null,
+              warmupMessageId: attempt0Ids.messageId,
+              warmupTurnCommandId: attempt0Ids.turnCommandId,
+              workspace,
+              generation: activeProxyGeneration,
+              abortedByStop: false,
+            };
+            this.activeWarmups.set(input.threadId, warmupEntry);
             let warmed = false;
+            let discoveryObserved = false;
             try {
-              const warmupTurn = await this.continueImpl(this.client, warmupParams, {
-                prepareTalkWorkspace: async () => false,
-                prefetchedThread: scoped.thread,
-                prefetchedWorkspace: workspace,
-              });
-              ({ warmed, freshProof: warmupFreshProof } = await this.waitForAntigravityWarmup(
+              // P1-25: Reconcile an existing synthetic warm-up for this exact operation before creating another.
+              const existingWarmupMsg = hasRealIdentity && Array.isArray(scoped.thread?.messages)
+                ? scoped.thread.messages.find((entry) => entry?.id === attempt0Ids.messageId)
+                : null;
+              let warmupTurn;
+              if (existingWarmupMsg) {
+                warmupTurn = {
+                  threadId: input.threadId,
+                  messageId: attempt0Ids.messageId,
+                  turnCommandId: attempt0Ids.turnCommandId,
+                };
+              } else {
+                const warmupParams = {
+                  threadId: input.threadId,
+                  message: ANTIGRAVITY_WARMUP_PROMPT,
+                  instanceId: effectiveInstanceId,
+                  ...(input.model !== undefined ? { model: input.model } : {}),
+                  ...(input.options !== undefined ? { options: input.options } : {}),
+                  ...(input.budget !== undefined ? { budget: input.budget } : {}),
+                  runtimeMode: input.runtimeMode,
+                  ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),
+                  ...attempt0Ids,
+                };
+                warmupTurn = await this.continueImpl(this.client, warmupParams, {
+                  prepareTalkWorkspace: async () => false,
+                  prefetchedThread: scoped.thread,
+                  prefetchedWorkspace: workspace,
+                });
+                if (isRecord(warmupTurn)) {
+                  if (typeof warmupTurn.messageId === "string") warmupEntry.warmupMessageId = warmupTurn.messageId;
+                  if (typeof warmupTurn.turnCommandId === "string") warmupEntry.warmupTurnCommandId = warmupTurn.turnCommandId;
+                }
+              }
+              ({ warmed, discoveryObserved, freshProof: warmupFreshProof } = await this.waitForAntigravityWarmup(
                 { threadId: input.threadId, ...(isRecord(warmupTurn) ? warmupTurn : {}) },
-                { signal: controller.signal, requireFreshReceipt: moveFreshToWarmup },
+                {
+                  signal: controller.signal,
+                  requireFreshReceipt: moveFreshToWarmup,
+                  workspace,
+                  requiredServerName,
+                  minDiscoveryGeneration: activeProxyGeneration,
+                },
               ));
+              // P1-23 + P1-25: Bounded to 1 recovery attempt when warm-up failed OR Jack MCP
+              // discovery was not observed; stop session, rotate generation, retry once, else fail closed.
+              if (!warmed && !controller.signal.aborted && !warmupEntry.abortedByStop) {
+                const attempt1Ids = makeWarmupIds(1);
+                await this.stopAntigravitySessionForRecovery(input.threadId, attempt1Ids.turnCommandId, trackedRestart);
+                if (servers?.length > 0 && typeof this.antigravityProxy?.setWorkspaceServers === "function" && this.antigravityProxy.port) {
+                  this.antigravityProxy.setWorkspaceServers(workspace, servers);
+                  activeProxyGeneration = this.antigravityProxy.generationFor(workspace);
+                  warmupEntry.generation = activeProxyGeneration;
+                }
+                warmupEntry.warmupMessageId = attempt1Ids.messageId;
+                warmupEntry.warmupTurnCommandId = attempt1Ids.turnCommandId;
+                const existingRecoveryMsg = hasRealIdentity && Array.isArray(scoped.thread?.messages)
+                  ? scoped.thread.messages.find((entry) => entry?.id === attempt1Ids.messageId)
+                  : null;
+                let recoveryTurn;
+                if (existingRecoveryMsg) {
+                  recoveryTurn = {
+                    threadId: input.threadId,
+                    messageId: attempt1Ids.messageId,
+                    turnCommandId: attempt1Ids.turnCommandId,
+                  };
+                } else {
+                  recoveryTurn = await this.continueImpl(this.client, {
+                    threadId: input.threadId,
+                    message: ANTIGRAVITY_WARMUP_PROMPT,
+                    instanceId: effectiveInstanceId,
+                    ...(input.model !== undefined ? { model: input.model } : {}),
+                    ...(input.options !== undefined ? { options: input.options } : {}),
+                    ...(input.budget !== undefined ? { budget: input.budget } : {}),
+                    runtimeMode: input.runtimeMode,
+                    ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),
+                    ...attempt1Ids,
+                  }, {
+                    prepareTalkWorkspace: async () => false,
+                    prefetchedThread: scoped.thread,
+                    prefetchedWorkspace: workspace,
+                  });
+                }
+                const recoveryOutcome = await this.waitForAntigravityWarmup(
+                  { threadId: input.threadId, ...(isRecord(recoveryTurn) ? recoveryTurn : {}) },
+                  {
+                    signal: controller.signal,
+                    requireFreshReceipt: moveFreshToWarmup,
+                    workspace,
+                    requiredServerName,
+                    minDiscoveryGeneration: activeProxyGeneration,
+                  },
+                );
+                warmed = recoveryOutcome.warmed;
+                discoveryObserved = recoveryOutcome.discoveryObserved;
+                if (recoveryOutcome.freshProof) warmupFreshProof = recoveryOutcome.freshProof;
+              }
             } finally {
-              if (this.activeWarmups.get(input.threadId) === controller) {
+              if (this.activeWarmups.get(input.threadId) === warmupEntry) {
                 this.activeWarmups.delete(input.threadId);
               }
             }
-            if (warmed) this.warmAntigravityThreads.add(input.threadId);
+            if (warmupEntry.abortedByStop || controller.signal.aborted) {
+              throw new Error("Antigravity session warm-up cancelled");
+            }
+            if (!warmed) {
+              this.clearAntigravityWarm(input.threadId);
+              if (activeProxyGeneration !== null) {
+                this.antigravityProxy?.revokeGeneration?.(workspace, activeProxyGeneration);
+              }
+              throw new Error(discoveryObserved === false ? ANTIGRAVITY_DISCOVERY_MISSING_REFUSAL : ANTIGRAVITY_WARMUP_FAILED_REFUSAL);
+            }
+            this.markAntigravityWarm(input.threadId, { workspace, generation: activeProxyGeneration });
             if (moveFreshToWarmup && warmupFreshProof && input.messageId && input.turnCommandId) {
               this.recordFreshAntigravityWarmupReceipt(
                 input.threadId,
@@ -1490,12 +1839,23 @@ export class LoopbackRuntimeAdapter {
                 warmupFreshProof,
               );
             }
+          } else if (!busy && this.warmAntigravityThreads.has(input.threadId)) {
+            this.markAntigravityWarm(input.threadId, { workspace, generation: activeProxyGeneration });
           }
           return written;
         },
         prefetchedThread: scoped.thread,
         prefetchedWorkspace: scoped.workspace,
       });
+      if (!isReplay && isRecord(res) && activeProxyGeneration !== null && effectiveInstanceId === "antigravity") {
+        this.recordTurnGeneration(
+          input.threadId,
+          res.messageId ?? input.messageId,
+          res.turnCommandId ?? input.turnCommandId,
+          activeWorkspaceForGen,
+          activeProxyGeneration,
+        );
+      }
       if (!isReplay && isRecord(res) && typeof input.message === "string") {
         this.recordDispatchedContinue(
           input.threadId,
@@ -1782,12 +2142,43 @@ export class LoopbackRuntimeAdapter {
   }
 
   interrupt(params) {
-    // If a synthetic Antigravity warm-up is running on this thread, abort it immediately
-    // so the lock frees cleanly and the real user turn is never dispatched after Stop.
-    if (isRecord(params) && typeof params.threadId === "string") {
-      this.activeWarmups.get(params.threadId)?.abort();
+    // P1-24: Validate params, replay/retarget state, and exact target identity
+    // BEFORE aborting any active Antigravity warm-up so a delayed Stop for Turn A
+    // can NEVER abort Turn B's newer warm-up on the same thread.
+    const input = requireInterruptParams(params);
+    const tuple = `${input.threadId}\u0000${input.messageId}\u0000${input.turnCommandId}`;
+    const remembered = this.interrupter.requests.get(input.requestId);
+    const isReplayedOrRetargeted = Boolean(remembered && (remembered.result || remembered.tuple !== tuple));
+    const warmup = this.activeWarmups.get(input.threadId);
+    if (warmup && !isReplayedOrRetargeted) {
+      const matchesReal = warmup.messageId !== null && warmup.turnCommandId !== null
+        && warmup.messageId === input.messageId && warmup.turnCommandId === input.turnCommandId;
+      const matchesWarmup = warmup.warmupMessageId !== null && warmup.warmupTurnCommandId !== null
+        && warmup.warmupMessageId === input.messageId && warmup.warmupTurnCommandId === input.turnCommandId;
+      // When the caller omitted messageId/turnCommandId on the warming turn, only
+      // match an unknown target (never a previously dispatched older turn on this thread).
+      const anonymousWarmup = warmup.messageId === null && warmup.turnCommandId === null
+        && !this.readDispatchedContinue(input.threadId, input.messageId);
+      if (matchesReal || matchesWarmup || anonymousWarmup) {
+        warmup.abortedByStop = true;
+        warmup.controller.abort();
+        // P0-6: Revoke the aborted warm-up's exact proxy generation immediately.
+        if (warmup.workspace && warmup.generation !== null) {
+          this.antigravityProxy?.revokeGeneration?.(warmup.workspace, warmup.generation);
+        }
+      }
     }
-    return this.interrupter.interrupt(params);
+    const turnGen = this.turnGenerations.get(tuple) ?? null;
+    return this.interrupter.interrupt(input).then((result) => {
+      // P0-6: Revoke the turn's proxy generation on confirmed cancellation OR uncertain
+      // Stop dispatch (never revoking a newer turn's generation on target_mismatch).
+      if (turnGen && (result.status === "cancelled"
+        || (result.status === "unavailable" && this.interrupter.wasStopRequested(result)))) {
+        this.antigravityProxy?.revokeGeneration?.(turnGen.workspace, turnGen.generation);
+        this.turnGenerations.delete(tuple);
+      }
+      return result;
+    });
   }
 
   async turnResult(params, { bounded = false, maxUserTurns } = {}) {
@@ -1910,6 +2301,13 @@ export class LoopbackRuntimeAdapter {
       if (stored && stored.instanceId === "antigravity") {
         await requireFreshProviderContext(this.client, { freshProviderContext: true, instanceId: result.instanceId });
         warmupFresh = { freshProviderContext: true, nativeContextGeneration: input.turnCommandId };
+      }
+    }
+    if (identityKey && result.state !== "pending") {
+      const turnGen = this.turnGenerations.get(identityKey);
+      if (turnGen) {
+        this.antigravityProxy?.revokeGeneration?.(turnGen.workspace, turnGen.generation);
+        this.turnGenerations.delete(identityKey);
       }
     }
     // Closed projection excludes all upstream additions and internal diagnostics.
