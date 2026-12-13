@@ -63,9 +63,49 @@ export const OPENCODE_FILE = "opencode.json";
 export const ANTIGRAVITY_DIRS = Object.freeze([".agents", path.join(".agents", "plugins"), path.join(".agents", "plugins", "jack-tools")]);
 export const ANTIGRAVITY_PLUGIN = path.join(".agents", "plugins", "jack-tools", "plugin.json");
 export const ANTIGRAVITY_FILE = path.join(".agents", "plugins", "jack-tools", "mcp_config.json");
-// sha256 of the plugin.json and mcp_config.json Tentacles last wrote. Those two files
-// without a matching marker refuse, and so does any other entry in jack-tools.
+// sha256 generation marker for plugin.json and mcp_config.json (v1: single combined hex;
+// v2: JSON { v: 2, committed, pending } so a crash mid-write recovers cleanly without
+// falsely refusing as foreign, while genuinely foreign/edited files still strictly refuse).
 export const ANTIGRAVITY_MARKER = ".jack-antigravity-mcp";
+const ANTIGRAVITY_MANAGED_TMP_RE = /^(?:plugin\.json|mcp_config\.json)\.\d+\.[0-9a-f]{12}\.tmp$/;
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
+
+function isValidAntigravityGen(entry) {
+  return entry !== null && typeof entry === "object" && !Array.isArray(entry)
+    && typeof entry.plugin === "string" && HEX_SHA256_RE.test(entry.plugin)
+    && typeof entry.config === "string" && HEX_SHA256_RE.test(entry.config)
+    && typeof entry.combined === "string" && HEX_SHA256_RE.test(entry.combined);
+}
+
+function parseAntigravityMarker(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (HEX_SHA256_RE.test(trimmed)) {
+    return { v: 1, combined: trimmed };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.v !== 2) return null;
+    const committed = parsed.committed === null ? null : (isValidAntigravityGen(parsed.committed) ? parsed.committed : undefined);
+    const pending = parsed.pending === null ? null : (isValidAntigravityGen(parsed.pending) ? parsed.pending : undefined);
+    if (committed === undefined || pending === undefined) return null;
+    if (committed === null && pending === null) return null;
+    return { v: 2, committed, pending };
+  } catch {
+    return null;
+  }
+}
+
+function readAntigravityMarker(workspace) {
+  try {
+    const markerPath = path.join(workspace, ANTIGRAVITY_MARKER);
+    const info = lstatSync(markerPath);
+    if (!info.isFile() || info.isSymbolicLink()) return null;
+    return parseAntigravityMarker(readFileSync(markerPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
 // Legacy stdio-bridge turn-servers file from pre-proxy builds; best-effort removed on upgrade.
 const LEGACY_ANTIGRAVITY_TURN_FILE = ".jack-antigravity-servers.json";
 // sha256 of the opencode.json Tentacles last wrote; any other file there refuses (B3 P3-1 on #109).
@@ -196,7 +236,7 @@ export function connectorsNeedRestart(workspace, servers, { instanceId, antigrav
   }
   // Tokens change every turn, so a non-empty list always needs a fresh session;
   // an empty list after an empty list changes nothing.
-  return servers.length > 0 || listedServers(workspace) > 0;
+  return servers.length > 0 || listedServers(workspace, instanceId) > 0;
 }
 
 function readJson(file) {
@@ -260,14 +300,55 @@ export function checkBotConnectorPaths(workspace, { opencode = false, cursor = f
   if (antigravity) {
     // Antigravity walks up from its cwd to the repository root for customizations (B3 P3-1 on #113).
     refuseGitAncestor(workspace, R.antigravityGitRepo);
+    const marker = readAntigravityMarker(workspace);
+    const inPendingRecovery = marker?.v === 2 && marker.pending !== null;
     // An owner's folder with anything else (hooks.json, rules/) is never adopted (B3 P3-2 on #113).
+    // Only an orphaned Tentacles temp file from an interrupted pending generation write is tolerated.
     const plugin = path.join(workspace, path.dirname(ANTIGRAVITY_PLUGIN));
-    if (kind(plugin) && readdirSync(plugin).some(name => name !== "plugin.json" && name !== "mcp_config.json")) throw new Error(R.antigravityFileNotOurs);
-    const files = [ANTIGRAVITY_PLUGIN, ANTIGRAVITY_FILE].map(file => [file, kind(path.join(workspace, file))]);
-    if (files.some(([, info]) => info)) {
-      let mark = null;
-      try { if (kind(path.join(workspace, ANTIGRAVITY_MARKER))?.isFile()) mark = readFileSync(path.join(workspace, ANTIGRAVITY_MARKER), "utf8").trim(); } catch { /* none */ }
-      if (files.some(([, info]) => !info?.isFile()) || mark !== sha256(files.map(([file]) => readFileSync(path.join(workspace, file), "utf8")).join(""))) throw new Error(R.antigravityFileNotOurs);
+    if (kind(plugin)) {
+      for (const name of readdirSync(plugin)) {
+        if (name === "plugin.json" || name === "mcp_config.json") continue;
+        if (inPendingRecovery && ANTIGRAVITY_MANAGED_TMP_RE.test(name)) {
+          const tmpInfo = kind(path.join(plugin, name));
+          if (tmpInfo && tmpInfo.isFile() && !tmpInfo.isSymbolicLink()) continue;
+        }
+        throw new Error(R.antigravityFileNotOurs);
+      }
+    }
+    const pluginInfo = kind(path.join(workspace, ANTIGRAVITY_PLUGIN));
+    const configInfo = kind(path.join(workspace, ANTIGRAVITY_FILE));
+    if (pluginInfo || configInfo) {
+      if ((pluginInfo && (!pluginInfo.isFile() || pluginInfo.isSymbolicLink()))
+        || (configInfo && (!configInfo.isFile() || configInfo.isSymbolicLink()))) {
+        throw new Error(R.antigravityFileNotOurs);
+      }
+      if (!marker) throw new Error(R.antigravityFileNotOurs);
+      const pluginText = pluginInfo ? readFileSync(path.join(workspace, ANTIGRAVITY_PLUGIN), "utf8") : null;
+      const configText = configInfo ? readFileSync(path.join(workspace, ANTIGRAVITY_FILE), "utf8") : null;
+      if (marker.v === 1) {
+        if (pluginText === null || configText === null || sha256(pluginText + configText) !== marker.combined) {
+          throw new Error(R.antigravityFileNotOurs);
+        }
+      } else {
+        const pluginHash = pluginText !== null ? sha256(pluginText) : null;
+        const configHash = configText !== null ? sha256(configText) : null;
+        const matchesCommitted = marker.committed !== null
+          && pluginHash === marker.committed.plugin
+          && configHash === marker.committed.config;
+        if (marker.pending === null) {
+          if (!matchesCommitted) throw new Error(R.antigravityFileNotOurs);
+        } else {
+          // Crash-recovery states between Step 1 (prepare marker), Step 2 (plugin.json),
+          // Step 3 (mcp_config.json), and Step 4 (commit marker).
+          const matchesAfterPluginWrite = pluginHash === marker.pending.plugin
+            && (marker.committed === null ? configHash === null : configHash === marker.committed.config);
+          const matchesPending = pluginHash === marker.pending.plugin
+            && configHash === marker.pending.config;
+          if (!matchesCommitted && !matchesAfterPluginWrite && !matchesPending) {
+            throw new Error(R.antigravityFileNotOurs);
+          }
+        }
+      }
     }
   }
   // Unproven Cursor road: only an admitted Cursor turn looks at Cursor's files.
@@ -739,9 +820,47 @@ export function trustCodexWorkspace(codexHome, workspace) {
   return commitCodexTrust(planCodexTrust(codexHome, workspace));
 }
 
-function listedServers(workspace) {
-  const servers = readJson(path.join(workspace, MCP_FILE)).mcpServers;
-  return servers && typeof servers === "object" && !Array.isArray(servers) ? Object.keys(servers).length : 0;
+function isRegularOwnedFile(file) {
+  try {
+    const info = lstatSync(file);
+    return info.isFile() && !info.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function markerMatchesFile(file, markerFile) {
+  if (!isRegularOwnedFile(file) || !isRegularOwnedFile(markerFile)) return false;
+  try {
+    const mark = readFileSync(markerFile, "utf8").trim();
+    return mark === sha256(readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+function listedServers(workspace, instanceId = null) {
+  let count = 0;
+  const mcp = readJson(path.join(workspace, MCP_FILE)).mcpServers;
+  if (mcp && typeof mcp === "object" && !Array.isArray(mcp)) count += Object.keys(mcp).length;
+  const codexFile = path.join(workspace, CODEX_FILE);
+  if (isRegularOwnedFile(codexFile)) {
+    try {
+      const parsed = codexServerNames(readFileSync(codexFile, "utf8"));
+      count += parsed.names.size;
+    } catch { /* ignore unreadable */ }
+  }
+  const opencodeFile = path.join(workspace, OPENCODE_FILE);
+  if (instanceId === "opencode" || markerMatchesFile(opencodeFile, path.join(workspace, OPENCODE_MARKER))) {
+    const oc = readJson(opencodeFile).mcp;
+    if (oc && typeof oc === "object" && !Array.isArray(oc)) count += Object.keys(oc).length;
+  }
+  const cursorFile = path.join(workspace, CURSOR_FILE);
+  if (instanceId === "cursor" || markerMatchesFile(cursorFile, path.join(workspace, CURSOR_MARKER))) {
+    const cur = readJson(cursorFile).mcpServers;
+    if (cur && typeof cur === "object" && !Array.isArray(cur)) count += Object.keys(cur).length;
+  }
+  return count;
 }
 
 /**
@@ -752,35 +871,65 @@ function listedServers(workspace) {
  * `codexTrust` is a planCodexTrust plan made before the restart; it wins over `codexHome`.
  * The caller restarts a live session first (connectorsNeedRestart), then writes.
  */
-export function writeBotConnectors(workspace, prepared, servers, { codexHome, codexTrust, opencode = false, cursor = false, antigravity = false, antigravityProxy = null } = {}) {
+export function writeBotConnectors(workspace, prepared, servers, { instanceId = null, codexHome, codexTrust, opencode = false, cursor = false, antigravity = false, antigravityProxy = null } = {}) {
   if (servers === undefined) return false;
   if (prepared !== true) {
     if (servers.length) throw new Error(R.notBotWorkspace);
     return false;
   }
+  const activeProvider = typeof instanceId === "string" && instanceId
+    ? instanceId
+    : antigravity ? "antigravity"
+      : opencode ? "opencode"
+        : cursor ? "cursor"
+          : (codexTrust !== undefined || codexHome) ? "codex"
+            : null;
+  const writesAntigravity = antigravity === true;
+  const writesOpencode = opencode === true;
+  const writesCursor = cursor === true;
+  const writesMcpJson = activeProvider === null || activeProvider === "claudeAgent" || activeProvider === "grok";
+  const writesCodex = activeProvider === null || activeProvider === "codex";
+
   // Fail closed before any disk writes or Codex trust edits if Antigravity needs a started proxy.
-  if (antigravity && servers.length > 0) {
+  if (writesAntigravity && servers.length > 0) {
     if (!antigravityProxy || typeof antigravityProxy.setWorkspaceServers !== "function" || !antigravityProxy.port) {
       throw new Error("Antigravity MCP proxy is required and must be started");
     }
   }
   if (codexTrust !== undefined && servers.length) commitCodexTrust(codexTrust);
   else if (codexHome && servers.length) trustCodexWorkspace(codexHome, workspace);
+
   const mcpServers = Object.fromEntries(servers.map(server => [server.name, {
     type: "http", url: server.url,
     ...(server.headers.length ? { headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])) } : {}),
   }]));
-  writePrivate(path.join(workspace, MCP_FILE), `${JSON.stringify({ mcpServers }, null, 2)}\n`);
-  if (cursor) {
+
+  // P1-26: Write authenticated connector configs ONLY for the active selected provider.
+  // Stale inactive provider files are cleared (never populated with raw upstream tokens).
+  const mcpPath = path.join(workspace, MCP_FILE);
+  if (writesMcpJson) {
+    writePrivate(mcpPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`);
+  } else if (isRegularOwnedFile(mcpPath)) {
+    writePrivate(mcpPath, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
+  }
+
+  const cursorPath = path.join(workspace, CURSOR_FILE);
+  const cursorMarkerPath = path.join(workspace, CURSOR_MARKER);
+  if (writesCursor) {
     const text = `${JSON.stringify({ mcpServers }, null, 2)}\n`;
     realDirectory(path.join(workspace, CURSOR_DIR));
-    writePrivate(path.join(workspace, CURSOR_FILE), text);
-    writePrivate(path.join(workspace, CURSOR_MARKER), `${sha256(text)}\n`);
+    writePrivate(cursorPath, text);
+    writePrivate(cursorMarkerPath, `${sha256(text)}\n`);
+  } else if (markerMatchesFile(cursorPath, cursorMarkerPath)) {
+    const cleared = `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`;
+    writePrivate(cursorPath, cleared);
+    writePrivate(cursorMarkerPath, `${sha256(cleared)}\n`);
   }
+
   // Only an Antigravity turn writes the plugin pointing at Tentacles' in-process
   // loopback proxy (upstream Jack tokens stay in RAM only, never on disk).
   // Switching away from Antigravity revokes this workspace's RAM proxy routes immediately.
-  if (antigravity) {
+  if (writesAntigravity) {
     for (const directory of ANTIGRAVITY_DIRS) realDirectory(path.join(workspace, directory));
     let entries = {};
     if (servers.length > 0) {
@@ -790,12 +939,44 @@ export function writeBotConnectors(workspace, prepared, servers, { codexHome, co
     }
     const plugin = `${JSON.stringify({ name: "jack-tools", description: "Agent Jack tools for this Bot, rewritten by Tentacles before every turn" }, null, 2)}\n`;
     const config = `${JSON.stringify({ mcpServers: entries }, null, 2)}\n`;
-    writePrivate(path.join(workspace, ANTIGRAVITY_PLUGIN), plugin);
-    writePrivate(path.join(workspace, ANTIGRAVITY_FILE), config);
-    writePrivate(path.join(workspace, ANTIGRAVITY_MARKER), `${sha256(plugin + config)}\n`);
+    const nextGen = {
+      plugin: sha256(plugin),
+      config: sha256(config),
+      combined: sha256(plugin + config),
+    };
+    const pluginFile = path.join(workspace, ANTIGRAVITY_PLUGIN);
+    const configFile = path.join(workspace, ANTIGRAVITY_FILE);
+    const markerFile = path.join(workspace, ANTIGRAVITY_MARKER);
+    // P1-27: Two-phase generation marker (prepare -> write plugin -> write config -> commit)
+    // so a crash between writes recovers cleanly without falsely triggering antigravityFileNotOurs.
+    const existingMarker = readAntigravityMarker(workspace);
+    let prevCommitted = existingMarker?.v === 2 ? existingMarker.committed : null;
+    if (prevCommitted === null && isRegularOwnedFile(pluginFile) && isRegularOwnedFile(configFile)) {
+      const curPlugin = readFileSync(pluginFile, "utf8");
+      const curConfig = readFileSync(configFile, "utf8");
+      prevCommitted = {
+        plugin: sha256(curPlugin),
+        config: sha256(curConfig),
+        combined: sha256(curPlugin + curConfig),
+      };
+    }
+    writePrivate(markerFile, `${JSON.stringify({ v: 2, committed: prevCommitted, pending: nextGen })}\n`);
+    writePrivate(pluginFile, plugin);
+    writePrivate(configFile, config);
+    writePrivate(markerFile, `${JSON.stringify({ v: 2, committed: nextGen, pending: null })}\n`);
+    // Clean up any orphaned managed temp files left by a prior mid-write crash.
+    const pluginDir = path.join(workspace, path.dirname(ANTIGRAVITY_PLUGIN));
+    try {
+      for (const name of readdirSync(pluginDir)) {
+        if (!ANTIGRAVITY_MANAGED_TMP_RE.test(name)) continue;
+        const candidate = path.join(pluginDir, name);
+        if (isRegularOwnedFile(candidate)) unlinkSync(candidate);
+      }
+    } catch { /* best-effort cleanup */ }
   } else {
     antigravityProxy?.clearWorkspace?.(workspace);
   }
+
   // Clean upgrade: best-effort remove any legacy `.jack-antigravity-servers.json` regular file.
   const legacyTurnFile = path.join(workspace, LEGACY_ANTIGRAVITY_TURN_FILE);
   try {
@@ -804,21 +985,37 @@ export function writeBotConnectors(workspace, prepared, servers, { codexHome, co
       unlinkSync(legacyTurnFile);
     }
   } catch { /* ignore ENOENT or transient errors */ }
-  realDirectory(path.join(workspace, CODEX_DIR));
-  writePrivate(path.join(workspace, CODEX_FILE), `# Written by Tentacles before every Jack Bot turn.\n${codexToml(servers)}`);
-  // Proven on OpenCode >= 2: only an OpenCode turn reads or writes opencode.json.
-  if (opencode) {
+
+  const codexPath = path.join(workspace, CODEX_FILE);
+  if (writesCodex) {
+    realDirectory(path.join(workspace, CODEX_DIR));
+    writePrivate(codexPath, `# Written by Tentacles before every Jack Bot turn.\n${codexToml(servers)}`);
+  } else if (isRegularOwnedFile(codexPath)) {
+    writePrivate(codexPath, "# Written by Tentacles before every Jack Bot turn.\n");
+  }
+
+  // Proven on OpenCode >= 2: only an OpenCode turn writes authenticated opencode.json;
+  // inactive turns clear only marker-owned opencode.json and never touch foreign files.
+  const opencodePath = path.join(workspace, OPENCODE_FILE);
+  const opencodeMarkerPath = path.join(workspace, OPENCODE_MARKER);
+  if (writesOpencode) {
     const text = `${JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: Object.fromEntries(servers.map(server => [server.name, {
       type: "remote", url: server.url, oauth: false,
       ...(server.headers.length ? { headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])) } : {}),
     }])) }, null, 2)}\n`;
-    writePrivate(path.join(workspace, OPENCODE_FILE), text);
-    writePrivate(path.join(workspace, OPENCODE_MARKER), `${sha256(text)}\n`);
+    writePrivate(opencodePath, text);
+    writePrivate(opencodeMarkerPath, `${sha256(text)}\n`);
+  } else if (markerMatchesFile(opencodePath, opencodeMarkerPath)) {
+    const cleared = `${JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: {} }, null, 2)}\n`;
+    writePrivate(opencodePath, cleared);
+    writePrivate(opencodeMarkerPath, `${sha256(cleared)}\n`);
   }
+
   // Claude Code asks before it loads a project `.mcp.json`; a Bot turn has
-  // nobody to ask. Only this file, which is rewritten every turn, is approved.
+  // nobody to ask. Enable only when Claude (or unspecified legacy caller) is active with servers.
   const settings = path.join(workspace, GUARD_FILE);
-  writePrivate(settings, `${JSON.stringify({ ...readJson(settings), enableAllProjectMcpServers: servers.length > 0 }, null, 2)}\n`);
+  const enableClaudeMcp = (activeProvider === null || activeProvider === "claudeAgent") && servers.length > 0;
+  writePrivate(settings, `${JSON.stringify({ ...readJson(settings), enableAllProjectMcpServers: enableClaudeMcp }, null, 2)}\n`);
   return true;
 }
 

@@ -57,6 +57,10 @@ export function requireInterruptParams(params) {
 // the first caller did not ask for `cancellation`.
 const REQUESTED = new WeakSet();
 
+export function wasStopRequested(envelope) {
+  return envelope !== null && typeof envelope === "object" && REQUESTED.has(envelope);
+}
+
 export function interruptEnvelope(input, status, outcome = null, { requested = false } = {}) {
   if (!TURN_INTERRUPT_STATUSES.includes(status)) throw new Error("Unknown interrupt status");
   const cancellation = status === "cancelled" ? "confirmed_cancelled"
@@ -152,14 +156,15 @@ export class TurnInterrupter {
 
   interrupt(params) {
     const input = requireInterruptParams(params);
+    const keyTuple = tupleKey(input);
     const remembered = this.requests.get(input.requestId);
     if (remembered) {
-      // A reused idempotency key can never retarget another turn.
-      if (remembered.tuple !== tupleKey(input)) return Promise.resolve(interruptEnvelope(input, "target_mismatch"));
+      // A reused idempotency key can never retarget another turn, even after unavailable.
+      if (remembered.tuple !== keyTuple) return Promise.resolve(interruptEnvelope(input, "target_mismatch"));
       if (remembered.result) return Promise.resolve(replayFor(input, remembered.result));
       if (remembered.promise) return remembered.promise.then((result) => replayFor(input, result));
     }
-    const entry = { tuple: tupleKey(input), promise: null, result: null };
+    const entry = remembered ?? { tuple: keyTuple, promise: null, result: null };
     const deadlineMs = Date.now() + this.totalBudgetMs;
     entry.promise = this.withThreadLock(input.threadId, () => this.interruptExact(input, deadlineMs))
       .catch((error) => {
@@ -171,13 +176,18 @@ export class TurnInterrupter {
       })
       .then((result) => {
         entry.promise = null;
-        if (result.status === "unavailable") this.requests.delete(input.requestId);
-        else entry.result = result;
+        if (result.status !== "unavailable") entry.result = result;
         return result;
       });
-    this.requests.set(input.requestId, entry);
-    this.evictSettled();
+    if (!remembered) {
+      this.requests.set(input.requestId, entry);
+      this.evictSettled();
+    }
     return entry.promise;
+  }
+
+  wasStopRequested(envelope) {
+    return wasStopRequested(envelope);
   }
 
   /**
@@ -194,7 +204,7 @@ export class TurnInterrupter {
     if (this.requests.size <= this.maxRememberedRequests) return;
     for (const [requestId, entry] of this.requests) {
       if (this.requests.size <= this.maxRememberedRequests) return;
-      if (entry.result) this.requests.delete(requestId);
+      if (!entry.promise) this.requests.delete(requestId);
     }
   }
 

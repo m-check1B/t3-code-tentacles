@@ -304,12 +304,14 @@ async function readBoundedBuffer(response, maxBytes) {
   return buf;
 }
 
-function snapshotRoute(route) {
-  if (!route || !route.active || !route.url || !route.headers || !route.configHash) return null;
+function snapshotRoute(route, expectedGeneration = null) {
+  if (!route || !route.active || route.revoked || !route.url || !route.headers || !route.configHash) return null;
+  if (expectedGeneration !== null && route.generation !== expectedGeneration) return null;
   return {
     url: route.url,
     headers: route.headers,
     configHash: route.configHash,
+    generation: route.generation,
   };
 }
 
@@ -321,10 +323,19 @@ function runSessionSerialized(session, task) {
 
 function clearRouteState(route) {
   route.active = false;
+  route.revoked = true;
   route.url = null;
   route.headers = null;
   route.configHash = null;
+  route.lastDiscoveryAt = null;
+  route.lastDiscoveryGeneration = null;
+  route.lastDiscoveryMethod = null;
+  for (const session of route.sessions.values()) {
+    session.deleted = true;
+    session.upstreamSid = null;
+  }
   route.sessions.clear();
+  try { route.turnAbortController?.abort(new Error("Route revoked")); } catch {}
   try { route.abortController?.abort(new Error("Route revoked")); } catch {}
 }
 
@@ -340,6 +351,7 @@ export class AntigravityMcpProxy {
     maxResponseBytes = MAX_RESPONSE_BYTES,
     maxInFlight = MAX_IN_FLIGHT,
     maxSessionsPerRoute = MAX_SESSIONS_PER_ROUTE,
+    now = Date.now,
   } = {}) {
     this._fetchImpl = fetchImpl;
     this._timeoutMs = timeoutMs;
@@ -351,12 +363,16 @@ export class AntigravityMcpProxy {
     this._maxResponseBytes = maxResponseBytes;
     this._maxInFlight = maxInFlight;
     this._maxSessionsPerRoute = maxSessionsPerRoute;
+    this._now = now;
     this._server = null;
     this._port = null;
     this._startPromise = null;
     this._generation = 0;
+    this._nextWorkspaceGeneration = 0;
     this._routesById = new Map();
     this._workspaceRoutes = new Map();
+    this._workspaceStates = new Map();
+    this._discoveryWaiters = new Set();
   }
 
   get port() {
@@ -424,6 +440,14 @@ export class AntigravityMcpProxy {
 
   async close() {
     this._generation += 1;
+    for (const waiter of [...this._discoveryWaiters]) {
+      waiter.finish(false);
+    }
+    for (const state of this._workspaceStates.values()) {
+      state.revoked = true;
+      try { state.abortController.abort(new Error("Proxy closed")); } catch {}
+    }
+    this._workspaceStates.clear();
     for (const route of this._routesById.values()) {
       clearRouteState(route);
     }
@@ -490,10 +514,31 @@ export class AntigravityMcpProxy {
     }
 
     const wsKey = path.resolve(workspace);
+    if (validated.length === 0) {
+      this.clearWorkspace(workspace);
+      return {};
+    }
+
     let wsMap = this._workspaceRoutes.get(wsKey);
     if (!wsMap) {
       wsMap = new Map();
       this._workspaceRoutes.set(wsKey, wsMap);
+    }
+
+    // P0-6: Advance workspace turn generation monotonically and abort any prior
+    // active turn generation so delayed/in-flight Turn A requests cannot overlap
+    // with or inherit Turn B's credentials.
+    const prevState = this._workspaceStates.get(wsKey) ?? null;
+    const generation = ++this._nextWorkspaceGeneration;
+    const turnAbortController = new AbortController();
+    this._workspaceStates.set(wsKey, {
+      generation,
+      revoked: false,
+      abortController: turnAbortController,
+    });
+    if (prevState) {
+      prevState.revoked = true;
+      try { prevState.abortController.abort(new Error("Superseded by newer turn generation")); } catch {}
     }
 
     // Revoke any previously registered routes for this workspace that are no longer in `servers`.
@@ -513,20 +558,32 @@ export class AntigravityMcpProxy {
         route.headers = item.headers;
         route.configHash = item.configHash;
         route.active = true;
+        route.revoked = false;
+        route.generation = generation;
+        route.turnAbortController = turnAbortController;
       } else {
         const routeId = randomBytes(18).toString("base64url");
         const localSecret = randomBytes(32).toString("base64url");
         route = {
+          workspaceKey: wsKey,
+          serverName: item.name,
           routeId,
           localSecret,
           secretDigest: sha256Buffer(localSecret),
           url: item.url,
           headers: item.headers,
           configHash: item.configHash,
+          generation,
+          revoked: false,
+          turnAbortController,
           sessions: new Map(),
           inFlight: 0,
           active: true,
           abortController: new AbortController(),
+          lastDiscoveryAt: null,
+          lastDiscoveryGeneration: null,
+          lastDiscoveryMethod: null,
+          discoveryCount: 0,
         };
         wsMap.set(item.name, route);
         this._routesById.set(routeId, route);
@@ -538,6 +595,116 @@ export class AntigravityMcpProxy {
       this._workspaceRoutes.delete(wsKey);
     }
     return entries;
+  }
+
+  generationFor(workspace) {
+    if (typeof workspace !== "string" || !workspace.trim()) return null;
+    const state = this._workspaceStates.get(path.resolve(workspace));
+    if (!state || state.revoked) return null;
+    return state.generation;
+  }
+
+  revokeGeneration(workspace, generation = null) {
+    if (typeof workspace !== "string" || !workspace.trim()) return false;
+    const wsKey = path.resolve(workspace);
+    const state = this._workspaceStates.get(wsKey);
+    if (!state) return false;
+    if (generation !== null && state.generation !== generation) return false;
+    state.revoked = true;
+    const wsMap = this._workspaceRoutes.get(wsKey);
+    if (wsMap) {
+      for (const route of wsMap.values()) {
+        route.revoked = true;
+        route.url = null;
+        route.headers = null;
+        route.configHash = null;
+      }
+    }
+    try { state.abortController.abort(new Error("Turn generation revoked")); } catch {}
+    for (const waiter of [...this._discoveryWaiters]) {
+      if (waiter.wsKey === wsKey && (waiter.minGeneration === null || waiter.minGeneration <= state.generation)) {
+        waiter.finish(false);
+      }
+    }
+    return true;
+  }
+
+  clearTurn(workspace, generation = null) {
+    return this.revokeGeneration(workspace, generation);
+  }
+
+  _matchesDiscovery(route, minGeneration = null) {
+    if (!route || !route.active || route.lastDiscoveryAt === null) return false;
+    if (minGeneration !== null && (route.lastDiscoveryGeneration === null || route.lastDiscoveryGeneration < minGeneration)) {
+      return false;
+    }
+    return true;
+  }
+
+  hasObservedDiscovery(workspace, { serverName = "jack", serverNames = null, minGeneration = null } = {}) {
+    if (typeof workspace !== "string" || !workspace.trim()) return false;
+    const wsMap = this._workspaceRoutes.get(path.resolve(workspace));
+    if (!wsMap) return false;
+    if (Array.isArray(serverNames) && serverNames.length > 0) {
+      return serverNames.every((name) => this._matchesDiscovery(wsMap.get(name), minGeneration));
+    }
+    return this._matchesDiscovery(wsMap.get(serverName), minGeneration);
+  }
+
+  lastDiscoveryAt(workspace, { serverName = "jack" } = {}) {
+    if (typeof workspace !== "string" || !workspace.trim()) return null;
+    const route = this._workspaceRoutes.get(path.resolve(workspace))?.get(serverName);
+    if (!route || !route.active) return null;
+    return route.lastDiscoveryAt;
+  }
+
+  waitForDiscovery(workspace, { serverName = "jack", minGeneration = null, timeoutMs = 4_000, signal = null } = {}) {
+    if (this.hasObservedDiscovery(workspace, { serverName, minGeneration })) {
+      return Promise.resolve(true);
+    }
+    if (typeof workspace !== "string" || !workspace.trim() || signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return Promise.resolve(false);
+    }
+    const wsKey = path.resolve(workspace);
+    const state = this._workspaceStates.get(wsKey);
+    if (!state || state.revoked) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const onAbort = () => finish(false);
+      const finish = (observed) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        signal?.removeEventListener("abort", onAbort);
+        this._discoveryWaiters.delete(waiter);
+        resolve(observed);
+      };
+      const waiter = { wsKey, serverName, minGeneration, finish };
+      this._discoveryWaiters.add(waiter);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
+  }
+
+  _recordDiscovery(route, method, generation) {
+    if (!route || !route.active || route.revoked) return;
+    route.lastDiscoveryAt = this._now();
+    route.lastDiscoveryGeneration = generation;
+    route.lastDiscoveryMethod = method;
+    route.discoveryCount += 1;
+    for (const waiter of [...this._discoveryWaiters]) {
+      if (waiter.wsKey === route.workspaceKey
+        && waiter.serverName === route.serverName
+        && (waiter.minGeneration === null || generation >= waiter.minGeneration)) {
+        waiter.finish(true);
+      }
+    }
   }
 
   entryFor(workspace, serverName) {
@@ -552,6 +719,15 @@ export class AntigravityMcpProxy {
   clearWorkspace(workspace) {
     if (typeof workspace !== "string" || !workspace.trim()) return;
     const wsKey = path.resolve(workspace);
+    const state = this._workspaceStates.get(wsKey);
+    if (state) {
+      state.revoked = true;
+      try { state.abortController.abort(new Error("Workspace cleared")); } catch {}
+      this._workspaceStates.delete(wsKey);
+    }
+    for (const waiter of [...this._discoveryWaiters]) {
+      if (waiter.wsKey === wsKey) waiter.finish(false);
+    }
     const wsMap = this._workspaceRoutes.get(wsKey);
     if (!wsMap) return;
     for (const route of wsMap.values()) {
@@ -561,7 +737,7 @@ export class AntigravityMcpProxy {
     this._workspaceRoutes.delete(wsKey);
   }
 
-  async _postUpstream({ route, url, headers, body, currentSessionId }) {
+  async _postUpstream({ route, url, headers, body, currentSessionId, turnSignal = null }) {
     const requestHeaders = new Headers();
     for (const [key, value] of Object.entries(headers)) {
       requestHeaders.set(key, value);
@@ -572,9 +748,10 @@ export class AntigravityMcpProxy {
     if (currentSessionId) requestHeaders.set("Mcp-Session-Id", currentSessionId);
     else requestHeaders.delete("Mcp-Session-Id");
     const timeoutSignal = AbortSignal.timeout(this._timeoutMs);
-    const signal = route?.abortController
-      ? AbortSignal.any([route.abortController.signal, timeoutSignal])
-      : timeoutSignal;
+    const signals = [timeoutSignal];
+    if (route?.abortController?.signal) signals.push(route.abortController.signal);
+    if (turnSignal) signals.push(turnSignal);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : timeoutSignal;
     return this._fetchImpl(url, {
       method: "POST",
       headers: requestHeaders,
@@ -584,7 +761,9 @@ export class AntigravityMcpProxy {
     });
   }
 
-  async _reinitializeUpstreamSession(route, session, upstream) {
+  async _reinitializeUpstreamSession(route, session, upstream, { expectedGeneration, turnSignal = null } = {}) {
+    if (session.deleted) return;
+    if (!snapshotRoute(route, expectedGeneration)) return;
     const initBody = JSON.stringify({
       jsonrpc: "2.0",
       id: "__tentacles_proxy_reinit__",
@@ -599,6 +778,7 @@ export class AntigravityMcpProxy {
         headers: upstream.headers,
         body: initBody,
         currentSessionId: null,
+        turnSignal,
       });
     } catch (error) {
       session.upstreamSid = null;
@@ -612,7 +792,7 @@ export class AntigravityMcpProxy {
       session.upstreamConfigHash = null;
       throw new UpstreamHttpError(initResponse.status);
     }
-    if (!route.active || route.configHash !== upstream.configHash) {
+    if (session.deleted || !route.active || route.revoked || route.generation !== expectedGeneration || route.configHash !== upstream.configHash) {
       return;
     }
     if (nextUpstreamSid) {
@@ -623,36 +803,33 @@ export class AntigravityMcpProxy {
           headers: upstream.headers,
           body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
           currentSessionId: nextUpstreamSid,
+          turnSignal,
         });
         await drainBody(notifResponse);
       } catch {
         // Best-effort initialized notification; keep session usable.
       }
     }
-    if (!route.active || route.configHash !== upstream.configHash) {
+    if (session.deleted || !route.active || route.revoked || route.generation !== expectedGeneration || route.configHash !== upstream.configHash) {
       return;
     }
     session.upstreamSid = nextUpstreamSid;
     session.upstreamConfigHash = upstream.configHash;
   }
 
-  async _ensureSessionFresh(route, session, { forceForSid = null } = {}) {
+  async _ensureSessionFresh(route, session, { forceForSid = null, expectedGeneration, turnSignal = null } = {}) {
     await runSessionSerialized(session, async () => {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const latest = snapshotRoute(route);
-        if (!latest) return;
-        const needsForce = forceForSid !== null
-          && session.upstreamConfigHash === latest.configHash
-          && session.upstreamSid === forceForSid;
-        const needsSync = session.upstreamConfigHash !== latest.configHash;
-        if (!needsForce && !needsSync) return;
-        session.upstreamSid = null;
-        session.upstreamConfigHash = null;
-        await this._reinitializeUpstreamSession(route, session, latest);
-        // If route rotated again while we were awaiting upstream initialize/initialized,
-        // loop once more to re-init for the latest snapshot instead of firing with null sid.
-        if (!route.active || route.configHash === latest.configHash) return;
-      }
+      if (session.deleted) return;
+      const latest = snapshotRoute(route, expectedGeneration);
+      if (!latest) return;
+      const needsForce = forceForSid !== null
+        && session.upstreamConfigHash === latest.configHash
+        && session.upstreamSid === forceForSid;
+      const needsSync = session.upstreamConfigHash !== latest.configHash;
+      if (!needsForce && !needsSync) return;
+      session.upstreamSid = null;
+      session.upstreamConfigHash = null;
+      await this._reinitializeUpstreamSession(route, session, latest, { expectedGeneration, turnSignal });
     });
   }
 
@@ -682,9 +859,13 @@ export class AntigravityMcpProxy {
       const providedDigest = sha256Buffer(token);
       const expectedDigest = route ? route.secretDigest : DUMMY_SECRET_DIGEST;
       const secretOk = timingSafeEqual(providedDigest, expectedDigest);
-      if (!route || !route.active || !hasBearer || token.length === 0 || !secretOk) {
+      if (!route || !route.active || route.revoked || !hasBearer || token.length === 0 || !secretOk) {
         return sendJson(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": "Bearer" });
       }
+
+      // P0-6: Pin the incoming HTTP request to the route's generation at arrival.
+      const requestGeneration = route.generation;
+      const turnSignal = route.turnAbortController?.signal ?? null;
 
       // 5. HTTP method handling.
       if (req.method === "GET") {
@@ -697,6 +878,7 @@ export class AntigravityMcpProxy {
         if (localSid) {
           const session = route.sessions.get(localSid);
           if (session) {
+            session.deleted = true;
             session.upstreamSid = null;
             route.sessions.delete(localSid);
           }
@@ -713,7 +895,7 @@ export class AntigravityMcpProxy {
       }
       route.inFlight += 1;
       try {
-        await this._handlePost(req, res, route);
+        await this._handlePost(req, res, route, requestGeneration, turnSignal);
       } finally {
         route.inFlight -= 1;
       }
@@ -722,7 +904,7 @@ export class AntigravityMcpProxy {
     }
   }
 
-  async _handlePost(req, res, route) {
+  async _handlePost(req, res, route, requestGeneration, turnSignal) {
     const sendCloseError = (statusCode, errorText) => {
       if (!res.writableEnded && !res.destroyed) {
         const body = Buffer.from(JSON.stringify({ error: errorText }), "utf8");
@@ -769,13 +951,23 @@ export class AntigravityMcpProxy {
     const isRequest = hasRequestId(message);
     const errorId = isRequest ? message.id : null;
     const isInitialize = message.method === "initialize";
+    const isDiscoveryMethod = isInitialize || message.method === "tools/list";
     const rawLocalSid = req.headers["mcp-session-id"];
     const localSid = typeof rawLocalSid === "string" && rawLocalSid.trim() ? rawLocalSid.trim() : null;
 
     const sendUnauthorized = () => sendJson(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": "Bearer" });
+    const sendGenerationRejected = () => {
+      if (!route.active || route.revoked) return sendUnauthorized();
+      return sendJson(res, 409, {
+        jsonrpc: "2.0",
+        id: errorId,
+        error: { code: -32001, message: "MCP turn generation superseded" },
+      });
+    };
+    const isSameGeneration = () => route.active && !route.revoked && route.generation === requestGeneration;
 
     const sendUpstreamFailure = (error, sessionHeader) => {
-      if (!route.active) return sendUnauthorized();
+      if (!isSameGeneration()) return sendGenerationRejected();
       const extra = sessionHeader ? { "Mcp-Session-Id": sessionHeader } : {};
       let safeMessage = "Upstream MCP request failed";
       if (error instanceof ResponseTooLargeError) {
@@ -794,8 +986,8 @@ export class AntigravityMcpProxy {
 
     // Case 1: initialize — forward without Mcp-Session-Id and allocate opaque localSid on 2xx.
     if (isInitialize) {
-      const upstream = snapshotRoute(route);
-      if (!upstream) return sendUnauthorized();
+      const upstream = snapshotRoute(route, requestGeneration);
+      if (!upstream) return sendGenerationRejected();
       let response;
       try {
         response = await this._postUpstream({
@@ -804,6 +996,7 @@ export class AntigravityMcpProxy {
           headers: upstream.headers,
           body: rawBody,
           currentSessionId: null,
+          turnSignal,
         });
       } catch (error) {
         return sendUpstreamFailure(error, null);
@@ -811,7 +1004,7 @@ export class AntigravityMcpProxy {
 
       if (!response.ok) {
         await drainBody(response);
-        if (!route.active) return sendUnauthorized();
+        if (!isSameGeneration()) return sendGenerationRejected();
         return sendJson(res, response.status, {
           jsonrpc: "2.0",
           id: errorId,
@@ -826,13 +1019,15 @@ export class AntigravityMcpProxy {
         return sendUpstreamFailure(error, null);
       }
 
-      if (!route.active) return sendUnauthorized();
+      if (!isSameGeneration()) return sendGenerationRejected();
 
       const upstreamSid = response?.headers?.get?.("mcp-session-id")?.trim() || null;
       const newLocalSid = randomBytes(24).toString("base64url");
       while (route.sessions.size >= this._maxSessionsPerRoute) {
         const oldest = route.sessions.keys().next().value;
         if (oldest === undefined) break;
+        const evicted = route.sessions.get(oldest);
+        if (evicted) evicted.deleted = true;
         route.sessions.delete(oldest);
       }
       route.sessions.set(newLocalSid, {
@@ -840,7 +1035,10 @@ export class AntigravityMcpProxy {
         upstreamSid,
         upstreamConfigHash: upstream.configHash,
         sessionGate: Promise.resolve(),
+        deleted: false,
       });
+
+      this._recordDiscovery(route, "initialize", requestGeneration);
 
       return sendBuffer(
         res,
@@ -853,8 +1051,8 @@ export class AntigravityMcpProxy {
 
     // Case 2: Non-initialize without localSid (e.g. `server/discover`) — forward statelessly.
     if (!localSid) {
-      const upstream = snapshotRoute(route);
-      if (!upstream) return sendUnauthorized();
+      const upstream = snapshotRoute(route, requestGeneration);
+      if (!upstream) return sendGenerationRejected();
       let response;
       try {
         response = await this._postUpstream({
@@ -863,6 +1061,7 @@ export class AntigravityMcpProxy {
           headers: upstream.headers,
           body: rawBody,
           currentSessionId: null,
+          turnSignal,
         });
       } catch (error) {
         return sendUpstreamFailure(error, null);
@@ -870,12 +1069,12 @@ export class AntigravityMcpProxy {
 
       if (response.status === 202 || response.status === 204) {
         await drainBody(response);
-        if (!route.active) return sendUnauthorized();
+        if (!isSameGeneration()) return sendGenerationRejected();
         return sendEmpty(res, response.status);
       }
       if (!response.ok) {
         await drainBody(response);
-        if (!route.active) return sendUnauthorized();
+        if (!isSameGeneration()) return sendGenerationRejected();
         return sendJson(res, response.status, {
           jsonrpc: "2.0",
           id: errorId,
@@ -890,7 +1089,8 @@ export class AntigravityMcpProxy {
         return sendUpstreamFailure(error, null);
       }
 
-      if (!route.active) return sendUnauthorized();
+      if (!isSameGeneration()) return sendGenerationRejected();
+      if (isDiscoveryMethod) this._recordDiscovery(route, message.method, requestGeneration);
 
       return sendBuffer(
         res,
@@ -901,34 +1101,41 @@ export class AntigravityMcpProxy {
     }
 
     // Case 3: Non-initialize with Mcp-Session-Id (stateful session with token-rotation + 404 recovery).
+    const sendUnknownSession = () => sendJson(res, 404, {
+      jsonrpc: "2.0",
+      id: errorId,
+      error: { code: -32001, message: "Unknown MCP session" },
+    });
     const session = route.sessions.get(localSid);
-    if (!session) {
-      return sendJson(res, 404, {
-        jsonrpc: "2.0",
-        id: errorId,
-        error: { code: -32001, message: "Unknown MCP session" },
-      });
+    if (!session || session.deleted) {
+      return sendUnknownSession();
     }
+    const sessionStillLive = () => !session.deleted && route.sessions.get(localSid) === session;
 
-    const initialUpstream = snapshotRoute(route);
-    if (!initialUpstream) return sendUnauthorized();
+    const initialUpstream = snapshotRoute(route, requestGeneration);
+    if (!initialUpstream) return sendGenerationRejected();
 
     try {
       if (session.upstreamConfigHash !== initialUpstream.configHash) {
-        await this._ensureSessionFresh(route, session);
+        await this._ensureSessionFresh(route, session, { expectedGeneration: requestGeneration, turnSignal });
       } else {
         await session.sessionGate.catch(() => {});
-        const afterWait = snapshotRoute(route);
-        if (afterWait && session.upstreamConfigHash !== afterWait.configHash) {
-          await this._ensureSessionFresh(route, session);
+        const afterWait = snapshotRoute(route, requestGeneration);
+        if (!afterWait) return sendGenerationRejected();
+        if (!sessionStillLive()) return sendUnknownSession();
+        if (session.upstreamConfigHash !== afterWait.configHash) {
+          await this._ensureSessionFresh(route, session, { expectedGeneration: requestGeneration, turnSignal });
         }
       }
     } catch (error) {
+      if (!isSameGeneration()) return sendGenerationRejected();
+      if (!sessionStillLive()) return sendUnknownSession();
       return sendUpstreamFailure(error, localSid);
     }
 
-    let activeUpstream = snapshotRoute(route);
-    if (!activeUpstream) return sendUnauthorized();
+    let activeUpstream = snapshotRoute(route, requestGeneration);
+    if (!activeUpstream) return sendGenerationRejected();
+    if (!sessionStillLive()) return sendUnknownSession();
     const usedUpstreamSid = session.upstreamConfigHash === activeUpstream.configHash
       ? session.upstreamSid
       : null;
@@ -941,15 +1148,23 @@ export class AntigravityMcpProxy {
         headers: activeUpstream.headers,
         body: rawBody,
         currentSessionId: usedUpstreamSid,
+        turnSignal,
       });
 
-      // Stale/expired upstream session mid-turn: ONE single-flight re-initialize + retry.
+      // Stale/expired upstream session mid-turn: ONE single-flight re-initialize + retry,
+      // strictly pinned to the arrival generation so a 404 retry NEVER inherits Turn B's credentials.
       if (response.status === 404 && usedUpstreamSid !== null) {
         await drainBody(response);
-        if (!route.active) return sendUnauthorized();
-        await this._ensureSessionFresh(route, session, { forceForSid: usedUpstreamSid });
-        activeUpstream = snapshotRoute(route);
-        if (!activeUpstream) return sendUnauthorized();
+        if (!isSameGeneration()) return sendGenerationRejected();
+        if (!sessionStillLive()) return sendUnknownSession();
+        await this._ensureSessionFresh(route, session, {
+          forceForSid: usedUpstreamSid,
+          expectedGeneration: requestGeneration,
+          turnSignal,
+        });
+        activeUpstream = snapshotRoute(route, requestGeneration);
+        if (!activeUpstream) return sendGenerationRejected();
+        if (!sessionStillLive()) return sendUnknownSession();
         const retrySid = session.upstreamConfigHash === activeUpstream.configHash
           ? session.upstreamSid
           : null;
@@ -959,26 +1174,38 @@ export class AntigravityMcpProxy {
           headers: activeUpstream.headers,
           body: rawBody,
           currentSessionId: retrySid,
+          turnSignal,
         });
       }
     } catch (error) {
+      if (!isSameGeneration()) return sendGenerationRejected();
+      if (!sessionStillLive()) return sendUnknownSession();
       return sendUpstreamFailure(error, localSid);
     }
 
+    if (!isSameGeneration()) {
+      await drainBody(response);
+      return sendGenerationRejected();
+    }
+    if (!sessionStillLive()) {
+      await drainBody(response);
+      return sendUnknownSession();
+    }
+
     const returnedUpstreamSid = response?.headers?.get?.("mcp-session-id")?.trim();
-    if (returnedUpstreamSid && response.ok && route.active && route.configHash === activeUpstream.configHash) {
+    if (returnedUpstreamSid && response.ok && isSameGeneration() && route.configHash === activeUpstream.configHash) {
       session.upstreamSid = returnedUpstreamSid;
     }
 
     if (response.status === 202 || response.status === 204) {
       await drainBody(response);
-      if (!route.active) return sendUnauthorized();
+      if (!isSameGeneration()) return sendGenerationRejected();
       return sendEmpty(res, response.status, { "Mcp-Session-Id": localSid });
     }
 
     if (!response.ok) {
       await drainBody(response);
-      if (!route.active) return sendUnauthorized();
+      if (!isSameGeneration()) return sendGenerationRejected();
       return sendJson(res, response.status, {
         jsonrpc: "2.0",
         id: errorId,
@@ -990,10 +1217,13 @@ export class AntigravityMcpProxy {
     try {
       responseBody = await readBoundedBuffer(response, this._maxResponseBytes);
     } catch (error) {
+      if (!sessionStillLive()) return sendUnknownSession();
       return sendUpstreamFailure(error, localSid);
     }
 
-    if (!route.active) return sendUnauthorized();
+    if (!sessionStillLive()) return sendUnknownSession();
+    if (!isSameGeneration()) return sendGenerationRejected();
+    if (isDiscoveryMethod) this._recordDiscovery(route, message.method, requestGeneration);
 
     return sendBuffer(
       res,

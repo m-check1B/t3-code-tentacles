@@ -579,8 +579,30 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
   let shellCalls = 0;
   let warmupRun = null;
   let warmupShellPolls = 0;
+  let providerStatus = "not_loaded";
   const messages = [];
   const runs = [];
+  let adapterRef = null;
+
+  const makeProjectionPayload = () => json({
+    snapshotSequence: 100,
+    projection: {
+      updatedAt: "2026-12-12T20:00:10.000Z",
+      thread: {
+        id: THREAD_ID,
+        projectId: PROJECT_ID,
+        title: "TOP G",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+      },
+      runs,
+      messages,
+      turnItems: [],
+      providerThreads: [{ providerInstanceId: "antigravity", status: providerStatus, pendingBackgroundTasks: [] }],
+      runtimeRequests: [],
+    },
+  });
 
   const client = new T3Client({
     orchestrationProtocol: 2,
@@ -617,27 +639,12 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
           })],
         });
       }
+      if (pathname === `/api/orchestration/threads/${THREAD_ID}/bounded`) {
+        return makeProjectionPayload();
+      }
       if (pathname === `/api/orchestration/threads/${THREAD_ID}`) {
         fullThreadCalls += 1;
-        return json({
-          snapshotSequence: 100,
-          projection: {
-            updatedAt: "2026-12-12T20:00:10.000Z",
-            thread: {
-              id: THREAD_ID,
-              projectId: PROJECT_ID,
-              title: "TOP G",
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-            },
-            runs,
-            messages,
-            turnItems: [],
-            providerThreads: [{ providerInstanceId: "antigravity", status: "idle", pendingBackgroundTasks: [] }],
-            runtimeRequests: [],
-          },
-        });
+        return makeProjectionPayload();
       }
       return new Response("", { status: 404 });
     },
@@ -650,7 +657,12 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
         providers: [{ instanceId: "antigravity", enabled: true, installed: true }],
       };
     }
+    if (payload.type === "thread.stop") {
+      providerStatus = "closed";
+      return { sequence: runs.length + 1 };
+    }
     if (payload.type === "message.dispatch") {
+      providerStatus = "idle";
       const runId = `run:thread:${THREAD_ID}:ordinal:${runs.length + 1}`;
       const run = {
         id: runId,
@@ -666,6 +678,15 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
       if (payload.text === ANTIGRAVITY_WARMUP_PROMPT) {
         warmupRun = run;
         warmupShellPolls = 0;
+        // Simulate real agy acp lazy MCP discovery handshake hitting the loopback proxy during warm-up.
+        const jackEntry = adapterRef?.antigravityProxy?.entryFor(ws, "jack");
+        if (jackEntry) {
+          void fetch(jackEntry.serverUrl, {
+            method: "POST",
+            headers: { Authorization: jackEntry.headers.Authorization, "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+          }).catch(() => {});
+        }
       } else {
         messages.push({ id: `asst-${runId}`, role: "assistant", runId, text: "Real answer", streaming: false });
       }
@@ -673,14 +694,23 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
     return { sequence: runs.length };
   };
 
+  const { createAntigravityMcpProxy } = await import("../src/antigravity-mcp-proxy.mjs");
+  const mockProxy = createAntigravityMcpProxy({
+    fetchImpl: async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26" } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-1" },
+    }),
+  });
   const adapter = new LoopbackRuntimeAdapter({
     client,
     workspaceHome: home,
+    antigravityProxy: mockProxy,
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 5,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: continueThread,
   });
+  adapterRef = adapter;
   adapter.jackOrigin = ORIGIN;
   t.after(() => adapter.close());
 
