@@ -491,13 +491,15 @@ async function main() {
   const client = computer ? new T3Client({ baseUrl: computer.t3Url, tokenFile: computer.tokenFile }) : new T3Client({ reauth: createAutoReauth() });
 
   if (command === "doctor") {
+    const localT3Home = process.env.TENTACLES_T3_HOME?.trim() || process.env.T3CODE_HOME?.trim() || path.join(os.homedir(), ".t3");
     const result = await doctor(client, {
       instanceId,
       pairStateFile: options["pair-state-file"] || DEFAULT_PAIR_STATE_FILE,
       models: options.models || "summary",
+      t3Home: computer ? null : localT3Home,
       // KRA-8715: the installed fingerprint comes from the local `t3 policy show`; a remote computer reports it unknown.
       policyShow: computer ? null : runPolicyShow({
-        t3Bin: policyT3Bin({ t3Bin: process.env.TENTACLES_T3_BIN || null, t3Home: process.env.TENTACLES_T3_HOME || path.join(os.homedir(), ".t3") }),
+        t3Bin: policyT3Bin({ t3Bin: process.env.TENTACLES_T3_BIN || null, t3Home: localT3Home }),
         t3Home: process.env.TENTACLES_T3_HOME || null,
       }),
       remoteAccess: Boolean(computer),

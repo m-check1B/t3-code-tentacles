@@ -464,6 +464,8 @@ export class LoopbackRuntimeAdapter {
     warmupReceiptsFile,
     workspaceHome,
     workspacePlatform,
+    t3Home,
+    refreshDirectory,
     continueImpl = continueThread,
     doctorImpl = doctor,
     pluginInventory = new PluginInventoryCache(),
@@ -512,6 +514,8 @@ export class LoopbackRuntimeAdapter {
       : warmupReceiptsFile;
     this.workspaceHome = workspaceHome;
     this.workspacePlatform = workspacePlatform;
+    this.t3Home = t3Home;
+    this.refreshDirectory = refreshDirectory;
     // Set by the pairer from the owner's pair offer; null admits no Jack-hosted entry.
     this.jackOrigin = null;
     this.continueImpl = continueImpl;
@@ -1722,6 +1726,8 @@ export class LoopbackRuntimeAdapter {
         pairStateFile: this.pairStateFile,
         models: "full",
         pluginInventory: this.pluginInventory,
+        ...(this.t3Home !== undefined ? { t3Home: this.t3Home } : {}),
+        ...(this.refreshDirectory !== undefined ? { refreshDirectory: this.refreshDirectory } : {}),
       })).finally(() => { this.modelRefresh = null; });
     }
     return this.modelRefresh;

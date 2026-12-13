@@ -1,9 +1,22 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { requireLoopbackUrl } from "./config.mjs";
+import { isDriverAllowed, policySummary } from "./managed-policy.mjs";
 // KRA-6725: Google Antigravity (Gemini) is a T3-native lab. T3 owns the ACP
 // agent download and the Google sign-in. Tentacles only reads T3's provider
 // snapshot and never handles Google credentials.
 
 export const ANTIGRAVITY_INSTANCE_ID = "antigravity";
+
+export const ANTIGRAVITY_WARMUP_COOLDOWN_MS = 10 * 60_000;
+export const ANTIGRAVITY_COLD_START_WARMUP_TIMEOUT_MS = 12_000;
+export const ANTIGRAVITY_COLD_START_WARMUP_POLL_MS = 500;
+export const ANTIGRAVITY_COLD_START_WARMUP_CLEANUP_TIMEOUT_MS = 2_000;
+export const ANTIGRAVITY_COLD_START_WARMUP_MODEL = "gemini-4-neon";
+export const ANTIGRAVITY_COLD_START_WARMUP_TITLE = "Antigravity session warmup";
+export const ANTIGRAVITY_COLD_START_WARMUP_PROMPT = "Reply OK";
+const ANTIGRAVITY_WARMUP_CLAIM_TAG = "antigravity:cold-start-warmup";
 
 // Synthetic warm-up turn prompt sent once on a cold Antigravity session with
 // Jack MCP tools so `antigravity acp` discovers `.agents/plugins/jack-tools`
@@ -211,4 +224,454 @@ const OLD_EFFORT_MODEL = /^(gemini-[a-z0-9][a-z0-9.-]*?)-(low|medium|high)$/;
 export function antigravityModelAlias(model) {
   const match = typeof model === "string" ? OLD_EFFORT_MODEL.exec(model) : null;
   return match ? { model: match[1], options: [{ id: "thought_level", value: match[2] }] } : null;
+}
+
+const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+
+function isAntigravityEnabled(configProvider, settings) {
+  if (!configProvider || configProvider.status === "disabled") return false;
+  if (Object.hasOwn(configProvider, "enabled") && configProvider.enabled !== true) return false;
+  const instance = settings?.providerInstances?.[ANTIGRAVITY_INSTANCE_ID];
+  if (instance != null) {
+    if (typeof instance !== "object" || Array.isArray(instance)) return false;
+    if (Object.hasOwn(instance, "enabled") && instance.enabled !== true) return false;
+    if (instance.config?.enabled === false) return false;
+    return true;
+  }
+  const catalog = settings?.providers?.[ANTIGRAVITY_INSTANCE_ID];
+  if (catalog && typeof catalog === "object" && !Array.isArray(catalog) && catalog.enabled === false) return false;
+  return configProvider.enabled === true || Boolean(catalog);
+}
+
+function findUniqueAntigravityProvider(config) {
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const matches = providers.filter((entry) => entry?.instanceId === ANTIGRAVITY_INSTANCE_ID);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * Checks whether local Antigravity credentials already exist on disk (or in
+ * settings/env for API-key auth modes) without reading or returning secret
+ * material. Used to guarantee cold-start warmup never triggers an interactive
+ * Google OAuth browser flow for users who have not signed in.
+ */
+export function hasLocalAntigravityCredentials({ t3Home, settings, provider, env = process.env } = {}) {
+  const rawAuthType = provider?.auth?.type
+    ?? settings?.providerInstances?.[ANTIGRAVITY_INSTANCE_ID]?.config?.authType
+    ?? settings?.providers?.[ANTIGRAVITY_INSTANCE_ID]?.authType;
+  const authType = nonEmptyString(rawAuthType) ? rawAuthType.trim() : "oauth-personal";
+  if (authType === "gemini-api-key" || authType === "agent-platform") {
+    const configKey = settings?.providerInstances?.[ANTIGRAVITY_INSTANCE_ID]?.config?.apiKey
+      ?? settings?.providers?.[ANTIGRAVITY_INSTANCE_ID]?.apiKey;
+    if (nonEmptyString(configKey)) return true;
+    if (authType === "gemini-api-key") {
+      return nonEmptyString(env?.GEMINI_API_KEY) || nonEmptyString(env?.GOOGLE_API_KEY);
+    }
+    return nonEmptyString(env?.ANTIGRAVITY_API_KEY) || nonEmptyString(env?.GOOGLE_API_KEY);
+  }
+  if (authType !== "oauth-personal") return false;
+  if (!nonEmptyString(t3Home) || !path.isAbsolute(t3Home)) return false;
+  const providersDir = path.join(t3Home, "userdata", "providers", ANTIGRAVITY_INSTANCE_ID);
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(providersDir);
+  } catch {
+    return false;
+  }
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+  let entries;
+  try {
+    entries = fs.readdirSync(providersDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const acpDir = path.join(providersDir, entry.name, "antigravity-acp");
+    try {
+      const acpStat = fs.lstatSync(acpDir);
+      if (!acpStat.isDirectory() || acpStat.isSymbolicLink()) continue;
+      const tokenPath = path.join(acpDir, "acp_token.json");
+      const tokenStat = fs.lstatSync(tokenPath);
+      if (!tokenStat.isFile() || tokenStat.isSymbolicLink() || tokenStat.size <= 0) continue;
+      if (uid !== null && tokenStat.uid !== uid) continue;
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true only when `config` shows the exact cold-start Antigravity state
+ * left by a fresh T3 Code server (`status: "warning"`, `auth.status: "unknown"`,
+ * `models: []`) on a supported T3 version where Antigravity is enabled,
+ * installed, healthy (no managed-runtime repair error), and allowed by policy.
+ */
+export function needsAntigravityColdStartWarmup(config, { settings, serverVersion } = {}) {
+  const configProvider = findUniqueAntigravityProvider(config);
+  if (!configProvider) return false;
+  if (!isAntigravityEnabled(configProvider, settings)) return false;
+  if (configProvider.installed !== true) return false;
+  if (configProvider.status !== "warning") return false;
+  if (configProvider.auth?.status !== "unknown") return false;
+  if (Array.isArray(configProvider.models) && configProvider.models.length > 0) return false;
+  if (repairCode(configProvider)) return false;
+  const version = serverVersion ?? (typeof config?.environment?.serverVersion === "string" ? config.environment.serverVersion : null);
+  if (t3SupportsAntigravity(version) !== true) return false;
+  const policy = policySummary(config);
+  if (policy) {
+    const driver = configProvider.driver ?? settings?.providerInstances?.[ANTIGRAVITY_INSTANCE_ID]?.driver ?? ANTIGRAVITY_INSTANCE_ID;
+    if (!isDriverAllowed(policy, driver)) return false;
+  }
+  return true;
+}
+
+const originWarmupsInFlight = new Map();
+const clientWarmupsInFlight = new WeakMap();
+const fallbackWarmupCooldowns = new WeakMap();
+
+function warmupScopeKey(config, t3Home) {
+  const env = config?.environment;
+  const serverToken = Number.isInteger(env?.serverPid) && env.serverPid > 0 ? `pid:${env.serverPid}`
+    : nonEmptyString(env?.startedAt) ? `started:${env.startedAt.trim()}`
+      : "";
+  return [ANTIGRAVITY_WARMUP_CLAIM_TAG, nonEmptyString(t3Home) ? t3Home : "", serverToken].join("\n");
+}
+
+function getInFlightStore(client) {
+  if (typeof client?.baseUrl === "string") {
+    const origin = requireLoopbackUrl(client.baseUrl, "T3_URL");
+    return {
+      key: (scope) => `${origin}\n${scope}`,
+      map: originWarmupsInFlight,
+    };
+  }
+  let map = clientWarmupsInFlight.get(client);
+  if (!map) {
+    map = new Map();
+    clientWarmupsInFlight.set(client, map);
+  }
+  return {
+    key: (scope) => scope,
+    map,
+  };
+}
+
+function defaultCooldownGuards(client, now, cooldownMs) {
+  let map = fallbackWarmupCooldowns.get(client);
+  if (!map) {
+    map = new Map();
+    fallbackWarmupCooldowns.set(client, map);
+  }
+  return {
+    isCooldownActive: (key) => {
+      const time = now();
+      return !Number.isFinite(time) || time < 0 || (map.has(key) && time - map.get(key) < cooldownMs);
+    },
+    claimCooldown: (key) => {
+      const time = now();
+      if (!Number.isFinite(time) || time < 0) return false;
+      if (map.has(key) && time - map.get(key) < cooldownMs) return false;
+      map.set(key, time);
+      return true;
+    },
+  };
+}
+
+async function withinSignal(signal, operation) {
+  signal?.throwIfAborted?.();
+  if (!signal) return await operation();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function sleepWithSignal(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    let timer;
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function bestEffortWithTimeout(ms, operation) {
+  let timer;
+  const pending = Promise.resolve().then(() => operation());
+  // Prevent unhandled rejections if the operation rejects after the timeout wins.
+  pending.catch(() => {});
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([pending, timeout]);
+  } catch {
+    /* best-effort cleanup */
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function joinInFlight(entry, signal, fallbackConfig) {
+  if (signal?.aborted) return fallbackConfig;
+  entry.waiters += 1;
+  let decremented = false;
+  const decrement = () => {
+    if (decremented) return;
+    decremented = true;
+    entry.waiters -= 1;
+    if (entry.waiters <= 0 && !entry.settled) {
+      entry.controller.abort(signal?.reason ?? new DOMException("Warmup aborted", "AbortError"));
+    }
+  };
+  let onAbort;
+  try {
+    if (!signal) {
+      const result = await entry.promise;
+      return result ?? fallbackConfig;
+    }
+    const aborted = new Promise((resolve) => {
+      onAbort = () => {
+        decrement();
+        resolve(fallbackConfig);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const result = await Promise.race([entry.promise.then((value) => value ?? fallbackConfig), aborted]);
+    return result;
+  } finally {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+    decrement();
+  }
+}
+
+/**
+ * Warms up a cold-started T3 Antigravity provider (`sign_in_unchecked` with
+ * `models: []`) by running a minimal disposable turn on an existing project and
+ * polling `server.getConfig` until T3 flips Antigravity to `ready` with live
+ * models (or bails out immediately on `unauthenticated`/`error`).
+ *
+ * Strictly guarded: never runs unless local credentials already exist, never
+ * creates stray projects, always deletes the disposable thread in `finally`,
+ * and enforces single-flight + cooldown so it never loops.
+ */
+export async function warmupAntigravityIfUnchecked(client, {
+  config,
+  settings,
+  serverVersion,
+  t3Home,
+  remoteAccess = false,
+  env = process.env,
+  now = Date.now,
+  signal,
+  hasCredentials,
+  isCooldownActive,
+  claimCooldown,
+  cooldownMs = ANTIGRAVITY_WARMUP_COOLDOWN_MS,
+  timeoutMs = ANTIGRAVITY_COLD_START_WARMUP_TIMEOUT_MS,
+  pollMs = ANTIGRAVITY_COLD_START_WARMUP_POLL_MS,
+  cleanupTimeoutMs = ANTIGRAVITY_COLD_START_WARMUP_CLEANUP_TIMEOUT_MS,
+} = {}) {
+  if (signal?.aborted) return config;
+  if (!needsAntigravityColdStartWarmup(config, { settings, serverVersion })) return config;
+  if (typeof client?.shell !== "function" || typeof client?.dispatch !== "function" || typeof client?.rpc !== "function") {
+    return config;
+  }
+
+  const scopeKey = warmupScopeKey(config, t3Home);
+  let store;
+  try {
+    store = getInFlightStore(client);
+  } catch {
+    return config;
+  }
+  const inFlightKey = store.key(scopeKey);
+  const existing = store.map.get(inFlightKey);
+  if (existing) {
+    return joinInFlight(existing, signal, config);
+  }
+
+  const configProvider = findUniqueAntigravityProvider(config);
+  const credentialsOk = typeof hasCredentials === "function"
+    ? Boolean(hasCredentials({ t3Home, settings, provider: configProvider, env }))
+    : typeof hasCredentials === "boolean"
+      ? hasCredentials
+      : remoteAccess === true
+        ? false
+        : hasLocalAntigravityCredentials({ t3Home, settings, provider: configProvider, env });
+  if (!credentialsOk) return config;
+
+  const fallbackGuards = (!isCooldownActive || !claimCooldown) ? defaultCooldownGuards(client, now, cooldownMs) : null;
+  const checkCooldown = isCooldownActive ?? fallbackGuards.isCooldownActive;
+  const takeCooldown = claimCooldown ?? fallbackGuards.claimCooldown;
+  try {
+    if (checkCooldown(scopeKey)) return config;
+  } catch {
+    return config;
+  }
+
+  const controller = new AbortController();
+  const effectiveCleanupTimeoutMs = Math.min(cleanupTimeoutMs, Math.max(50, timeoutMs));
+  const runWarmup = async () => {
+    const warmupSignal = controller.signal;
+    const deadlineTimer = setTimeout(() => {
+      controller.abort(new DOMException("Antigravity warmup timeout", "TimeoutError"));
+    }, timeoutMs);
+    let threadId = null;
+    let threadCreated = false;
+    try {
+      const shell = await withinSignal(warmupSignal, () => client.shell({ signal: warmupSignal }));
+      const projects = Array.isArray(shell?.projects) ? shell.projects : [];
+      const project = projects.find((entry) => entry && nonEmptyString(entry.id) && entry.deletedAt == null);
+      if (!project) return config;
+
+      let claimed = false;
+      try {
+        claimed = Boolean(takeCooldown(scopeKey));
+      } catch {
+        claimed = false;
+      }
+      if (!claimed) return config;
+
+      threadId = randomUUID();
+      const isoNow = () => {
+        const ts = now();
+        return new Date(Number.isFinite(ts) ? ts : Date.now()).toISOString();
+      };
+      const modelSelection = { instanceId: ANTIGRAVITY_INSTANCE_ID, model: ANTIGRAVITY_COLD_START_WARMUP_MODEL };
+      try {
+        await withinSignal(warmupSignal, () => client.dispatch({
+          type: "thread.create",
+          commandId: randomUUID(),
+          threadId,
+          projectId: project.id,
+          title: ANTIGRAVITY_COLD_START_WARMUP_TITLE,
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: isoNow(),
+        }));
+        threadCreated = true;
+      } catch (error) {
+        if (warmupSignal.aborted) threadCreated = true;
+        throw error;
+      }
+
+      try {
+        await withinSignal(warmupSignal, () => client.dispatch({
+          type: "thread.turn.start",
+          commandId: randomUUID(),
+          threadId,
+          message: {
+            messageId: randomUUID(),
+            role: "user",
+            text: ANTIGRAVITY_COLD_START_WARMUP_PROMPT,
+            attachments: [],
+          },
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: isoNow(),
+        }));
+      } catch {
+        // Even if turn start failed (e.g. unauthenticated), reread config once if still within budget.
+        if (!warmupSignal.aborted) {
+          try {
+            const reread = await withinSignal(warmupSignal, () => client.rpc("server.getConfig", {}, { signal: warmupSignal }));
+            if (reread && typeof reread === "object") return reread;
+          } catch { /* keep fail-closed config */ }
+        }
+        return config;
+      }
+
+      const deadline = now() + timeoutMs;
+      let latestConfig = config;
+      while (!warmupSignal.aborted) {
+        let nextConfig = null;
+        try {
+          nextConfig = await withinSignal(warmupSignal, () => client.rpc("server.getConfig", {}, { signal: warmupSignal }));
+        } catch {
+          if (warmupSignal.aborted) break;
+        }
+        if (nextConfig && typeof nextConfig === "object") {
+          latestConfig = nextConfig;
+          const nextProvider = findUniqueAntigravityProvider(nextConfig);
+          if (nextProvider) {
+            const modelCount = Array.isArray(nextProvider.models) ? nextProvider.models.length : 0;
+            if (nextProvider.status === "ready" && nextProvider.auth?.status === "authenticated" && modelCount > 0) {
+              return nextConfig;
+            }
+            if (nextProvider.auth?.status === "unauthenticated" || nextProvider.status === "error") {
+              return nextConfig;
+            }
+          }
+        }
+        const remaining = deadline - now();
+        if (remaining <= 0) break;
+        try {
+          await sleepWithSignal(Math.min(pollMs, remaining), warmupSignal);
+        } catch {
+          break;
+        }
+      }
+      return latestConfig;
+    } catch {
+      return config;
+    } finally {
+      clearTimeout(deadlineTimer);
+      if (threadCreated && threadId) {
+        const ts = now();
+        const cleanupCreatedAt = new Date(Number.isFinite(ts) ? ts : Date.now()).toISOString();
+        await bestEffortWithTimeout(effectiveCleanupTimeoutMs, () => client.dispatch({
+          type: "thread.session.stop",
+          commandId: randomUUID(),
+          threadId,
+          createdAt: cleanupCreatedAt,
+        }));
+        await bestEffortWithTimeout(effectiveCleanupTimeoutMs, () => client.dispatch({
+          type: "thread.delete",
+          commandId: randomUUID(),
+          threadId,
+          createdAt: cleanupCreatedAt,
+        }));
+      }
+    }
+  };
+
+  const entry = { controller, waiters: 0, settled: false, promise: null };
+  const promise = runWarmup().finally(() => {
+    entry.settled = true;
+    if (store.map.get(inFlightKey) === entry) {
+      store.map.delete(inFlightKey);
+    }
+  });
+  entry.promise = promise;
+  store.map.set(inFlightKey, entry);
+  return joinInFlight(entry, signal, config);
 }
