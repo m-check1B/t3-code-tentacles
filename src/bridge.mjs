@@ -3,6 +3,7 @@ import { t3Support, talkMissingAction } from "./t3-support.mjs";
 import { TURN_INTERRUPT_CONTRACT } from "./turn-interrupt.mjs";
 import { inspectLeakedSessions, threadSessionStop, waitForRestartableSession } from "./orchestrate.mjs";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -54,7 +55,16 @@ import { pluginInventoryBlock } from "./plugin-inventory.mjs";
 import { LAB_NAMES, labName } from "./lab-names.mjs";
 import { inspectInstanceWebTools } from "./web-tools.mjs";
 import { codexHomeFromSettings, codexServerNames, readSmallRegularFile } from "./bot-connectors.mjs";
-import { ANTIGRAVITY_INSTANCE_ID, antigravityAction, antigravityModelAlias, antigravityRealTurnIds, antigravityWarmupKey, applyAntigravityState } from "./antigravity.mjs";
+import {
+  ANTIGRAVITY_INSTANCE_ID,
+  ANTIGRAVITY_WARMUP_COOLDOWN_MS,
+  antigravityAction,
+  antigravityModelAlias,
+  antigravityRealTurnIds,
+  antigravityWarmupKey,
+  applyAntigravityState,
+  warmupAntigravityIfUnchecked,
+} from "./antigravity.mjs";
 import { nativeDeliveryAck, T3RpcRejectedError, V2_PROTOCOL } from "./t3-v2.mjs";
 import { DELIVERY_INTENT_UNSUPPORTED, STEER_NOT_READY, STEER_UNSUPPORTED, TURN_ALREADY_FINISHED } from "./refusal-codes.mjs";
 import { enforceManagedPolicy, isDriverAllowed, managedPolicyReport, policySummary } from "./managed-policy.mjs";
@@ -1756,24 +1766,48 @@ const DOCTOR_TIMEOUT_MS = 15_000;
 const DOCTOR_REFRESH_INTERVAL_MS = 60_000;
 const doctorRefreshes = new WeakMap();
 
-function claimDoctorRefresh(client, instanceId, time, directory) {
+function ownedPrivateStat(stat) {
+  return (typeof process.getuid !== "function" || stat.uid === process.getuid())
+    && (process.platform === "win32" || (stat.mode & 0o077) === 0);
+}
+
+function doctorCooldownFile(origin, key, directory) {
+  return path.join(directory, createHash("sha256").update(`${origin}\n${key}`).digest("hex"));
+}
+
+function isDoctorCooldownActive(client, key, time, directory, intervalMs = DOCTOR_REFRESH_INTERVAL_MS) {
+  if (!Number.isFinite(time) || time < 0) return true;
+  if (typeof client.baseUrl !== "string") {
+    const refreshes = doctorRefreshes.get(client);
+    return Boolean(refreshes?.has(key) && time - refreshes.get(key) < intervalMs);
+  }
+  const origin = requireLoopbackUrl(client.baseUrl, "T3_URL");
+  let parent;
+  try { parent = fs.lstatSync(directory); } catch (error) { if (error.code === "ENOENT") return false; return true; }
+  if (!parent.isDirectory() || parent.isSymbolicLink() || !ownedPrivateStat(parent)) return true;
+  const file = doctorCooldownFile(origin, key, directory);
+  let link;
+  try { link = fs.lstatSync(file); } catch (error) { if (error.code === "ENOENT") return false; return true; }
+  if (!link.isFile() || link.isSymbolicLink() || link.nlink !== 1 || link.size !== 0 || !ownedPrivateStat(link)) return true;
+  return time - link.mtimeMs < intervalMs;
+}
+
+function claimDoctorCooldown(client, key, time, directory, intervalMs = DOCTOR_REFRESH_INTERVAL_MS) {
   if (!Number.isFinite(time) || time < 0) return false;
   // Real clients share timestamp-only claims across CLI invocations. Narrow
   // in-memory fake clients have no origin and never touch the user's state.
   if (typeof client.baseUrl !== "string") {
     let refreshes = doctorRefreshes.get(client);
     if (!refreshes) doctorRefreshes.set(client, refreshes = new Map());
-    if (refreshes.has(instanceId) && time - refreshes.get(instanceId) < DOCTOR_REFRESH_INTERVAL_MS) return false;
-    refreshes.set(instanceId, time);
+    if (refreshes.has(key) && time - refreshes.get(key) < intervalMs) return false;
+    refreshes.set(key, time);
     return true;
   }
   const origin = requireLoopbackUrl(client.baseUrl, "T3_URL");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const parent = fs.lstatSync(directory);
-  const owned = (stat) => (typeof process.getuid !== "function" || stat.uid === process.getuid())
-    && (process.platform === "win32" || (stat.mode & 0o077) === 0);
-  if (!parent.isDirectory() || parent.isSymbolicLink() || !owned(parent)) return false;
-  const file = path.join(directory, createHash("sha256").update(`${origin}\n${instanceId}`).digest("hex"));
+  if (!parent.isDirectory() || parent.isSymbolicLink() || !ownedPrivateStat(parent)) return false;
+  const file = doctorCooldownFile(origin, key, directory);
   const release = acquireStateLock(file);
   if (!release) return false;
   let descriptor;
@@ -1785,18 +1819,22 @@ function claimDoctorRefresh(client, instanceId, time, directory) {
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       const link = fs.lstatSync(file);
-      if (!link.isFile() || link.isSymbolicLink() || link.nlink !== 1 || link.size !== 0 || !owned(link)) return false;
+      if (!link.isFile() || link.isSymbolicLink() || link.nlink !== 1 || link.size !== 0 || !ownedPrivateStat(link)) return false;
       descriptor = fs.openSync(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     }
     const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0 || !owned(stat)) return false;
-    if (!created && time - stat.mtimeMs < DOCTOR_REFRESH_INTERVAL_MS) return false;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0 || !ownedPrivateStat(stat)) return false;
+    if (!created && time - stat.mtimeMs < intervalMs) return false;
     fs.futimesSync(descriptor, time / 1000, time / 1000);
     return true;
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);
     release();
   }
+}
+
+function claimDoctorRefresh(client, instanceId, time, directory) {
+  return claimDoctorCooldown(client, instanceId, time, directory, DOCTOR_REFRESH_INTERVAL_MS);
 }
 
 async function withinDoctorDeadline(signal, operation) {
@@ -1875,6 +1913,11 @@ async function doctorReport(client, {
   pluginInventory = null,
   now = Date.now,
   refreshDirectory = path.join(path.dirname(DEFAULT_BRIDGE_STATE_FILE), "doctor-refresh"),
+  t3Home = process.env.TENTACLES_T3_HOME?.trim() || process.env.T3CODE_HOME?.trim() || path.join(os.homedir(), ".t3"),
+  antigravityWarmupHasCredentials,
+  antigravityWarmupTimeoutMs,
+  antigravityWarmupPollMs,
+  antigravityWarmupCleanupTimeoutMs,
   policyShow = null,
   remoteAccess = false,
   signal,
@@ -1926,6 +1969,28 @@ async function doctorReport(client, {
   if (refreshed.some(Boolean)) {
     try { config = await withinDoctorDeadline(signal, () => client.rpc("server.getConfig", {}, { signal })); }
     catch { /* Keep the original fail-closed snapshot when the reread fails. */ }
+  }
+  // Stock T3 Code starts Antigravity with auth.status === "unknown" and models: []
+  // even after server.refreshProviders; only starting a session populates auth and
+  // models. Warm up once per cooldown when local credentials already exist on disk.
+  if (!signal.aborted) {
+    try {
+      const warmedConfig = await warmupAntigravityIfUnchecked(client, {
+        config,
+        settings,
+        t3Home,
+        remoteAccess,
+        now,
+        signal,
+        hasCredentials: antigravityWarmupHasCredentials,
+        ...(antigravityWarmupTimeoutMs !== undefined ? { timeoutMs: antigravityWarmupTimeoutMs } : {}),
+        ...(antigravityWarmupPollMs !== undefined ? { pollMs: antigravityWarmupPollMs } : {}),
+        ...(antigravityWarmupCleanupTimeoutMs !== undefined ? { cleanupTimeoutMs: antigravityWarmupCleanupTimeoutMs } : {}),
+        isCooldownActive: (key) => isDoctorCooldownActive(client, key, now(), refreshDirectory, ANTIGRAVITY_WARMUP_COOLDOWN_MS),
+        claimCooldown: (key) => claimDoctorCooldown(client, key, now(), refreshDirectory, ANTIGRAVITY_WARMUP_COOLDOWN_MS),
+      });
+      if (warmedConfig && typeof warmedConfig === "object") config = warmedConfig;
+    } catch { /* Keep the original fail-closed snapshot when warmup fails. */ }
   }
   const talk = await talkProbe;
   const providers = Array.isArray(config?.providers) ? config.providers : [];
