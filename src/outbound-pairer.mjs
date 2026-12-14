@@ -936,6 +936,17 @@ export class LoopbackRuntimeAdapter {
       this.clearAntigravityWarm(threadId);
       return true;
     }
+    // Existing Antigravity conversation with prior turns (and not errored or
+    // restarted by a genuine plugin change): NEVER inject a synthetic READY
+    // warm-up turn on continuation, after user Stop / Force-Send, or after
+    // a desktop app / pairer restart.
+    const hasPriorTurns = Array.isArray(thread.messages) && thread.messages.length > 0;
+    if (hasPriorTurns && session.status !== "error") {
+      const ws = workspace ?? this.warmAntigravityMeta.get(threadId)?.workspace
+        ?? (typeof thread.worktreePath === "string" ? thread.worktreePath : null);
+      this.markAntigravityWarm(threadId, { workspace: ws });
+      return false;
+    }
     // P1-21 (KRA-11503): `agy acp` idles out in the background (~2-3 min).
     // Once idle past antigravityIdleTtlMs (default 90s), treat as cold so we
     // re-warm and prove fresh MCP discovery before dispatching the real prompt.
@@ -1667,27 +1678,32 @@ export class LoopbackRuntimeAdapter {
           if (moveFreshToWarmup && busy) {
             throw threadBusyError(FRESH_TURN_BUSY_REFUSAL);
           }
-          const sessionStopped = restartVerdict.restarted || restartVerdict.reason === "already_stopped";
+          const pluginRestarted = restartVerdict.restarted === true;
+          const sessionStopped = pluginRestarted || restartVerdict.reason === "already_stopped";
           let cold = !busy && this.isAntigravityCold(input.threadId, scoped.thread, {
-            restarted: sessionStopped,
+            restarted: pluginRestarted,
             workspace,
             requiredServerName,
           });
-          if (!moveFreshToWarmup && cold && !sessionStopped && scoped.fromShell) {
-            // Shell summaries omit providerThreads; on the first Antigravity turn with
-            // connectors after a pairer restart, verify live providerThreads once before
-            // paying for a synthetic warm-up turn.
+          if (!moveFreshToWarmup && cold && !pluginRestarted && scoped.fromShell) {
+            // Shell summaries omit messages and providerSessions/providerThreads; on
+            // Antigravity continuation after Force-Send / Stop or a pairer restart,
+            // verify full thread detail once before paying for a synthetic warm-up turn.
             try {
               const full = await this.readScopedThread(input.threadId, { preferShell: false });
               scoped = full;
               cold = !threadHasActiveTurn(scoped.thread) && this.isAntigravityCold(input.threadId, scoped.thread, {
-                restarted: sessionStopped,
+                restarted: pluginRestarted,
                 workspace,
                 requiredServerName,
               });
             } catch {
               // Keep fail-closed cold = true if the full read fails.
             }
+          }
+          if (!busy && !moveFreshToWarmup && !cold && sessionStopped
+            && !(Array.isArray(scoped.thread?.messages) && scoped.thread.messages.length > 0)) {
+            cold = true;
           }
           if (moveFreshToWarmup || cold) {
             this.clearAntigravityWarm(input.threadId);
@@ -2177,6 +2193,12 @@ export class LoopbackRuntimeAdapter {
         this.antigravityProxy?.revokeGeneration?.(turnGen.workspace, turnGen.generation);
         this.turnGenerations.delete(tuple);
       }
+      if ((result.status === "cancelled" || result.status === "already_terminal")
+        && this.warmAntigravityThreads.has(input.threadId)) {
+        this.markAntigravityWarm(input.threadId, {
+          workspace: this.warmAntigravityMeta.get(input.threadId)?.workspace ?? turnGen?.workspace ?? null,
+        });
+      }
       return result;
     });
   }
@@ -2308,6 +2330,11 @@ export class LoopbackRuntimeAdapter {
       if (turnGen) {
         this.antigravityProxy?.revokeGeneration?.(turnGen.workspace, turnGen.generation);
         this.turnGenerations.delete(identityKey);
+      }
+      if (result.instanceId === "antigravity" && this.warmAntigravityThreads.has(input.threadId)) {
+        this.markAntigravityWarm(input.threadId, {
+          workspace: this.warmAntigravityMeta.get(input.threadId)?.workspace ?? turnGen?.workspace ?? null,
+        });
       }
     }
     // Closed projection excludes all upstream additions and internal diagnostics.

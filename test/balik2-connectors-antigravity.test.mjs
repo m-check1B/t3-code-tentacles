@@ -667,6 +667,9 @@ test("P1-24 & P1-25: delayed Stop for Turn A never aborts Turn B warm-up, determ
   assert.equal(dispatched[0].turnCommandId, id0a.turnCommandId, "continuation warm-up used deterministic turnCommandId");
 
   // 3. Matching Stop for Turn C while Turn C is warming up DOES abort Turn C immediately!
+  // Reset threadMessages to represent a cold 0-turn thread (existing conversations with
+  // prior turns never re-run synthetic READY warm-up without freshProviderContext/plugin restart).
+  threadMessages.length = 0;
   adapter.clearAntigravityWarm(threadId);
   warmupBDone = false;
   const turnCPromise = adapter.continue({
