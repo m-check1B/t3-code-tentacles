@@ -14,6 +14,8 @@ const SHA256_HEX = /^[a-f0-9]{64}$/;
 const MAX_JOURNAL_BYTES = 128 * 1024 * 1024;
 const MAX_MIGRATION_BYTES = 512 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
+const MAX_MESSAGE_TEXT_CHARS = 100_000;
+const MESSAGE_TRUNCATION_SUFFIX = "\n…[truncated]";
 const ARTIFACTS_SUBDIR = "artifacts";
 const PAGE_BYTES = 750_000; // Preserve existing 1 MiB relay frame limit.
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -273,6 +275,19 @@ function filterAntigravityWarmup(thread) {
   return { messages, activities, latestTurn, warmupTurnIds };
 }
 
+function capMessageText(text) {
+  if (text.length <= MAX_MESSAGE_TEXT_CHARS) return text;
+  let sliceEnd = MAX_MESSAGE_TEXT_CHARS - MESSAGE_TRUNCATION_SUFFIX.length;
+  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
+  if (sliceEnd > 0) {
+    const lastCode = text.charCodeAt(sliceEnd - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      sliceEnd -= 1;
+    }
+  }
+  return `${text.slice(0, sliceEnd)}${MESSAGE_TRUNCATION_SUFFIX}`;
+}
+
 /**
  * Compact allowlisted projection; raw terminal input/output and auth stay unread.
  * `journaled` holds event ids already in the journal: a message journaled under
@@ -288,21 +303,22 @@ export function projectThreadEvents(thread, { journaled } = {}) {
     if (message.streaming === true || message.isStreaming === true) continue;
     if (message.role === "assistant" && thread.session?.status === "running"
       && (!message.turnId || message.turnId === thread.session?.activeTurnId)) continue;
-    if (!safeText(message.id, 160) || typeof message.text !== "string" || message.text.length > 100_000) throw new Error("Invalid thread message");
+    if (!safeText(message.id, 160) || typeof message.text !== "string") throw new Error("Invalid thread message");
     if (!message.text) continue;
+    const messageText = capMessageText(message.text);
     // turn-result reports an unsafe upstream id as safeResultId(id); the journal
     // must name the same message the same way or Jack imports the reply twice.
     const messageId = journaled?.has(`message:${message.id}`) ? message.id : safeResultId(message.id);
     const eventId = `message:${messageId}`;
     projected.push({ eventId, kind: "message", occurredAt: iso(message.createdAt),
-      payload: { role: message.role, text: message.text, messageId,
+      payload: { role: message.role, text: messageText, messageId,
         ...(safeText(message.turnId, 200) ? { turnId: message.turnId } : {}) } });
     // Only explicit user marks become memory candidates. Jack revalidates the
     // complete original text against its durable-facts parser, including
       // fences, quotes and message-wide negation. This is a candidate, not
       // authorization to persist memory; Jack resolves face/team scope.
     if (message.role === "user") {
-      for (const line of message.text.split(/\r?\n/)) {
+      for (const line of messageText.split(/\r?\n/)) {
         const match = /^[ \t]*(?:Remember that|Remember:|Fact:)[ \t]+(.{1,280})[ \t]*$/.exec(line);
         if (!match) continue;
         const text = match[1].replace(/\s+/g, " ").trim();
