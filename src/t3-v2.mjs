@@ -326,7 +326,7 @@ function validateBackgroundWork(projection) {
   if (projection.thread) validateThreadEnums(projection.thread);
   const knownWorkStatuses = new Set(["idle", "pending", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]);
   const workTypes = new Set(["command_execution", "dynamic_tool", "subagent"]);
-  for (const key of ["turnItems", "subagents", "providerThreads", "runtimeRequests"]) {
+  for (const key of ["turnItems", "subagents", "providerThreads", "runtimeRequests", "providerSessions"]) {
     if (projection[key] !== undefined && !Array.isArray(projection[key]))
       throw new T3V2UnsupportedError("T3 V2 background-work projection is not supported");
   }
@@ -386,22 +386,96 @@ function sessionStatus(status) {
 
 export const LIVE_PROVIDER_THREAD_STATUSES = Object.freeze(["active", "idle"]);
 export const STOPPED_PROVIDER_THREAD_STATUSES = Object.freeze(["not_loaded", "closed", "archived", "error"]);
+export const LIVE_PROVIDER_SESSION_STATUSES = Object.freeze(["starting", "ready", "running", "waiting", "active", "idle"]);
+export const STOPPED_PROVIDER_SESSION_STATUSES = Object.freeze(["stopped", "closed", "error", "exited", "not_loaded", "archived"]);
 const LIVE_PROVIDER_THREAD_STATUS_SET = new Set(LIVE_PROVIDER_THREAD_STATUSES);
 const STOPPED_PROVIDER_THREAD_STATUS_SET = new Set(STOPPED_PROVIDER_THREAD_STATUSES);
+const LIVE_PROVIDER_SESSION_STATUS_SET = new Set(LIVE_PROVIDER_SESSION_STATUSES);
+const STOPPED_PROVIDER_SESSION_STATUS_SET = new Set(STOPPED_PROVIDER_SESSION_STATUSES);
 
 function normalizeProviderSessionStatus(raw) {
   if (typeof raw !== "string") return null;
   if (LIVE_PROVIDER_THREAD_STATUS_SET.has(raw) || STOPPED_PROVIDER_THREAD_STATUS_SET.has(raw)) return raw;
-  if (raw === "running" || raw === "ready" || raw === "starting") return "active";
-  if (raw === "stopped") return "closed";
+  if (raw === "running" || raw === "ready" || raw === "starting" || raw === "waiting") return "active";
+  if (raw === "stopped" || raw === "exited") return "closed";
   return null;
+}
+
+function isProviderSessionLive(session) {
+  if (!isRecord(session)) return false;
+  const status = session.status;
+  if (typeof status !== "string" || status === "") return false;
+  if (STOPPED_PROVIDER_SESSION_STATUS_SET.has(status)) return false;
+  // Matches T3 Code's own isLiveProviderSession (status !== "stopped" && status !== "error"),
+  // failing closed on known live statuses ("starting", "ready", "running", "waiting", "active", "idle")
+  // as well as any unrecognized future live status.
+  return true;
+}
+
+function selectProviderSessions(providerSessions, providerThreads, instanceId) {
+  if (!Array.isArray(providerSessions)) return [];
+  const validSessions = providerSessions.filter(isRecord);
+  if (validSessions.length === 0) return [];
+  const sessionsById = new Map();
+  for (const entry of validSessions) {
+    if (typeof entry.id === "string" && entry.id !== "") {
+      sessionsById.set(entry.id, entry);
+    }
+  }
+  const seenIds = new Set();
+  const matched = [];
+  const add = (entry) => {
+    if (!entry) return;
+    if (typeof entry.id === "string" && entry.id !== "") {
+      if (seenIds.has(entry.id)) return;
+      seenIds.add(entry.id);
+    }
+    matched.push(entry);
+  };
+  if (Array.isArray(providerThreads)) {
+    const matchingThreads = instanceId
+      ? providerThreads.filter((entry) => isRecord(entry) && (!entry.providerInstanceId || entry.providerInstanceId === instanceId))
+      : providerThreads.filter(isRecord);
+    for (const pt of matchingThreads) {
+      if (typeof pt.providerSessionId === "string" && pt.providerSessionId !== "") {
+        add(sessionsById.get(pt.providerSessionId));
+      }
+    }
+  }
+  const byInstance = instanceId
+    ? validSessions.filter((entry) => {
+      const id = providerThreadInstanceId(entry);
+      return !id || id === instanceId;
+    })
+    : validSessions;
+  for (const entry of byInstance) add(entry);
+  return matched;
+}
+
+function pickLatestProviderSession(sessions) {
+  if (!Array.isArray(sessions) || sessions.length === 0) return null;
+  let best = sessions[0];
+  let bestTs = typeof best.updatedAt === "string" ? Date.parse(best.updatedAt) : Number.NaN;
+  for (let i = 1; i < sessions.length; i += 1) {
+    const candidate = sessions[i];
+    const ts = typeof candidate.updatedAt === "string" ? Date.parse(candidate.updatedAt) : Number.NaN;
+    if (Number.isFinite(ts) && (!Number.isFinite(bestTs) || ts >= bestTs)) {
+      best = candidate;
+      bestTs = ts;
+    } else if (!Number.isFinite(ts) && !Number.isFinite(bestTs)) {
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 export function isV2Thread(thread) {
   return Boolean(
     isRecord(thread)
     && (thread.orchestrationProtocol === V2_PROTOCOL
+      || Array.isArray(thread.providerSessions)
       || Array.isArray(thread.providerThreads)
+      || typeof thread.session?.providerSessionStatus === "string"
       || typeof thread.session?.providerThreadStatus === "string"
       || typeof thread.session?.providerProcessRunning === "boolean"),
   );
@@ -410,14 +484,31 @@ export function isV2Thread(thread) {
 /**
  * Distinguishes a genuinely stopped/exited provider process from a completed/idle
  * V2 run whose provider process is still alive in RAM (P1-22).
+ * In T3 Code V2 (protocol 2), `providerSessions` tracks the live provider runtime
+ * process while `providerThreads` retains historical logical threads at `"idle"`
+ * even after `session/close` marks the provider session `"stopped"` or detaches it.
  * Returns "live" | "stopped" | "unknown".
  */
 export function providerProcessState(thread) {
   if (!isRecord(thread)) return "unknown";
   const session = isRecord(thread.session) ? thread.session : null;
   if (isV2Thread(thread)) {
+    const hasActiveRun = Boolean(session && (session.activeTurnId != null || session.status === "running" || session.status === "starting"));
+    const instanceId = session?.providerInstanceId ?? thread.modelSelection?.instanceId ?? null;
+    if (Array.isArray(thread.providerSessions)) {
+      if (hasActiveRun) return "live";
+      const candidates = selectProviderSessions(thread.providerSessions, thread.providerThreads, instanceId);
+      if (candidates.some(isProviderSessionLive)) {
+        return "live";
+      }
+      return "stopped";
+    }
+    if (typeof session?.providerSessionStatus === "string") {
+      if (hasActiveRun) return "live";
+      if (STOPPED_PROVIDER_SESSION_STATUS_SET.has(session.providerSessionStatus)) return "stopped";
+      if (LIVE_PROVIDER_SESSION_STATUS_SET.has(session.providerSessionStatus)) return "live";
+    }
     if (Array.isArray(thread.providerThreads)) {
-      const instanceId = session?.providerInstanceId ?? thread.modelSelection?.instanceId ?? null;
       const matching = instanceId
         ? thread.providerThreads.filter((entry) => isRecord(entry) && (!entry.providerInstanceId || entry.providerInstanceId === instanceId))
         : thread.providerThreads.filter(isRecord);
@@ -433,11 +524,11 @@ export function providerProcessState(thread) {
     if (typeof session?.providerProcessRunning === "boolean") {
       return session.providerProcessRunning ? "live" : "stopped";
     }
-    if (session && (session.activeTurnId != null || session.status === "running" || session.status === "starting")) {
+    if (hasActiveRun) {
       return "live";
     }
-    // A V2 shell-only summary omits providerThreads; completed/idle run status
-    // NEVER proves the underlying provider process has exited.
+    // A V2 shell-only summary omits providerSessions/providerThreads; completed/idle
+    // run status NEVER proves the underlying provider process has exited.
     return "unknown";
   }
   const status = session?.status ?? null;
@@ -447,8 +538,11 @@ export function providerProcessState(thread) {
 }
 
 function v1Thread(thread, { status, activeRunId, lastError, pendingKinds, updatedAt, providerThreadStatus = undefined }) {
+  const rawProviderSessionStatus = typeof thread.providerSession?.status === "string" && thread.providerSession.status !== ""
+    ? thread.providerSession.status
+    : null;
   const normalizedProviderStatus = normalizeProviderSessionStatus(
-    providerThreadStatus ?? thread.providerThreadStatus ?? thread.providerSession?.status ?? null,
+    providerThreadStatus ?? rawProviderSessionStatus ?? thread.providerThreadStatus ?? null,
   );
   const providerProcessRunning = normalizedProviderStatus === null
     ? null
@@ -689,11 +783,30 @@ function projectedProviderThreads(projection) {
     const instanceId = providerThreadInstanceId(provider);
     const contextUsage = sanitizeTokenUsage(provider.contextUsage);
     return {
+      ...(typeof provider.id === "string" && provider.id !== "" ? { id: provider.id } : {}),
       status: provider.status,
       ...(instanceId !== null ? { providerInstanceId: instanceId } : {}),
+      ...(typeof provider.providerSessionId === "string" && provider.providerSessionId !== ""
+        ? { providerSessionId: provider.providerSessionId }
+        : {}),
       ...(contextUsage ? { contextUsage } : {}),
     };
   });
+}
+
+function projectedProviderSessions(projection) {
+  if (!Array.isArray(projection?.providerSessions)) return null;
+  return projection.providerSessions
+    .filter(isRecord)
+    .map((session) => {
+      const instanceId = providerThreadInstanceId(session);
+      return {
+        ...(typeof session.id === "string" && session.id !== "" ? { id: session.id } : {}),
+        ...(typeof session.status === "string" && session.status !== "" ? { status: session.status } : {}),
+        ...(instanceId !== null ? { providerInstanceId: instanceId } : {}),
+        ...(typeof session.updatedAt === "string" && session.updatedAt !== "" ? { updatedAt: session.updatedAt } : {}),
+      };
+    });
 }
 
 function liveProviderThreadStatus(providerThreads, instanceId) {
@@ -704,6 +817,63 @@ function liveProviderThreadStatus(providerThreads, instanceId) {
   if (matching.length === 0) return null;
   const live = matching.findLast((entry) => entry.status === "active" || entry.status === "idle");
   return (live ?? matching.at(-1)).status;
+}
+
+function deriveV2ProviderProcess(projection, { providerThreads, providerSessions, instanceId, hasActiveRun }) {
+  const threadStatus = liveProviderThreadStatus(providerThreads, instanceId);
+  if (Array.isArray(providerSessions)) {
+    const candidates = selectProviderSessions(providerSessions, providerThreads, instanceId);
+    const liveSessions = candidates.filter(isProviderSessionLive);
+    if (liveSessions.length > 0) {
+      const latestLive = pickLatestProviderSession(liveSessions);
+      return {
+        providerSessionStatus: latestLive?.status ?? "running",
+        providerThreadStatus: LIVE_PROVIDER_THREAD_STATUS_SET.has(threadStatus)
+          ? threadStatus
+          : (normalizeProviderSessionStatus(latestLive?.status) ?? "active"),
+        providerProcessRunning: true,
+      };
+    }
+    const latestCandidate = pickLatestProviderSession(candidates);
+    if (hasActiveRun) {
+      return {
+        providerSessionStatus: latestCandidate?.status ?? null,
+        providerThreadStatus: "active",
+        providerProcessRunning: true,
+      };
+    }
+    return {
+      providerSessionStatus: latestCandidate?.status ?? "stopped",
+      providerThreadStatus: normalizeProviderSessionStatus(latestCandidate?.status) ?? "not_loaded",
+      providerProcessRunning: false,
+    };
+  }
+  const singleSessionStatus = typeof projection?.providerSession?.status === "string" && projection.providerSession.status !== ""
+    ? projection.providerSession.status
+    : (typeof projection?.thread?.providerSession?.status === "string" && projection.thread.providerSession.status !== ""
+      ? projection.thread.providerSession.status
+      : null);
+  if (singleSessionStatus !== null) {
+    if (STOPPED_PROVIDER_SESSION_STATUS_SET.has(singleSessionStatus) && !hasActiveRun) {
+      return {
+        providerSessionStatus: singleSessionStatus,
+        providerThreadStatus: normalizeProviderSessionStatus(singleSessionStatus) ?? "closed",
+        providerProcessRunning: false,
+      };
+    }
+    return {
+      providerSessionStatus: singleSessionStatus,
+      providerThreadStatus: LIVE_PROVIDER_THREAD_STATUS_SET.has(threadStatus)
+        ? threadStatus
+        : (normalizeProviderSessionStatus(singleSessionStatus) ?? "active"),
+      providerProcessRunning: true,
+    };
+  }
+  return {
+    providerSessionStatus: null,
+    providerThreadStatus: threadStatus,
+    providerProcessRunning: threadStatus !== null ? LIVE_PROVIDER_THREAD_STATUS_SET.has(threadStatus) : false,
+  };
 }
 
 /** V2 thread detail ({ snapshotSequence, projection }) -> V1 detail ({ thread }). */
@@ -725,6 +895,7 @@ export function threadDetailToV1(detail, threadId) {
     : undefined;
   const pendingKinds = (projection.runtimeRequests ?? []).filter((request) => request.status === "pending").map((request) => request.kind);
   const providerThreads = projectedProviderThreads(projection);
+  const providerSessions = projectedProviderSessions(projection);
   const summary = v1Thread(thread, {
     status: active?.status ?? latest?.status ?? "idle",
     activeRunId: active?.id,
@@ -732,11 +903,13 @@ export function threadDetailToV1(detail, threadId) {
     pendingKinds,
     updatedAt: projection.updatedAt,
   });
-  const providerThreadStatus = liveProviderThreadStatus(providerThreads, summary.session.providerInstanceId)
-    ?? normalizeProviderSessionStatus(projection.providerSession?.status ?? thread.providerSession?.status ?? null);
-  const providerProcessRunning = providerThreadStatus !== null
-    ? LIVE_PROVIDER_THREAD_STATUS_SET.has(providerThreadStatus)
-    : false;
+  const hasActiveRun = Boolean(active);
+  const { providerSessionStatus, providerThreadStatus, providerProcessRunning } = deriveV2ProviderProcess(projection, {
+    providerThreads,
+    providerSessions,
+    instanceId: summary.session.providerInstanceId,
+    hasActiveRun,
+  });
   const contextUsage = selectProviderContextUsage(projection, {
     providerThreadId: active?.providerThreadId ?? latest?.providerThreadId ?? null,
     instanceId: summary.session.providerInstanceId,
@@ -760,9 +933,11 @@ export function threadDetailToV1(detail, threadId) {
       ...summary,
       session: {
         ...summary.session,
+        ...(providerSessionStatus !== null ? { providerSessionStatus } : {}),
         providerThreadStatus,
         providerProcessRunning,
       },
+      ...(providerSessions !== null ? { providerSessions } : {}),
       providerThreads,
       ...(contextUsage ? { contextUsage } : {}),
       ...(tokenUsage ? { tokenUsage } : {}),

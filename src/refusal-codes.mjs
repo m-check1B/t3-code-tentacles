@@ -36,6 +36,8 @@ export const REFUSALS = Object.freeze({
   "model.fast_mode_twice": "This Cursor model already sets fast mode; use composer-2.5 with the fast-mode option, or composer-2.5-fast without it.",
   "tentacles.update": "Update Tentacles on this computer, then send again.",
   "t3.unreachable": "Start T3 Code (Beta) on this computer, then send again.",
+  "t3.session_restart_timeout": "T3 Code did not finish restarting this Talk's local session in time; send again.",
+  "t3.projection_timeout": "T3 Code took too long to update this Talk's state; send again.",
   try_again: "This computer was busy as the turn started; send again.",
   unknown: "This computer could not run the turn; check the Tentacles log on this computer.",
 });
@@ -102,6 +104,9 @@ const BY_TEXT = new Map([
 const BY_SHAPE = [
   [/^[a-z-]{1,40} does not accept remote parameter \S{1,200}$/, "tentacles.update"],
   [/^T3 RPC [\w.:/-]{1,80} websocket failed$/, "t3.unreachable"],
+  [/^Timed out waiting for T3 projection: restartable session in thread [A-Za-z0-9._:-]{1,128}$/, "t3.session_restart_timeout"],
+  [/^Timed out waiting for T3 projection: (?:thread [A-Za-z0-9._:-]{1,128}|project [A-Za-z0-9._:-]{1,128}|message [A-Za-z0-9._:-]{1,128} in thread [A-Za-z0-9._:-]{1,128})$/, "t3.projection_timeout"],
+  [/^Timed out waiting for message [A-Za-z0-9._:-]{1,128} in thread [A-Za-z0-9._:-]{1,128}$/, "t3.projection_timeout"],
   [/^Antigravity model alias gemini-[a-z0-9.-]{1,80} conflicts with option thought_level$/, "model.thinking_level_twice"],
   [/^Cursor model alias composer-2\.5-fast conflicts with option fastMode$/, "model.fast_mode_twice"],
 ];

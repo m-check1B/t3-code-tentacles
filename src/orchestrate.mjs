@@ -841,7 +841,7 @@ export async function waitForRestartableSession(client, threadId, { timeoutMs = 
     if (detail && (status === null || status === "stopped" || status === "error")) {
       if (!requireProviderStopped || !isV2Thread(thread)) return detail;
       // P1-22: On T3 V2, a completed/idle run maps to session.status === "stopped"
-      // while the provider process (providerThreads) may still be live ("idle"/"active").
+      // while the provider process (providerSessions / legacy providerThreads) may still be live.
       // Require positive confirmation that the provider process exited.
       if (providerProcessState(thread) === "stopped") return detail;
     }

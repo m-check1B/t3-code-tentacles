@@ -810,8 +810,10 @@ export async function restartIdleSession(client, threadId, turnCommandId) {
   }
   // P1-22: On T3 V2, a completed/idle run maps to session.status === "stopped"
   // even when the underlying provider process (Claude Agent, Codex, Antigravity)
-  // is still alive in RAM (providerThreads status === "idle"). Consult provider-thread
-  // state and only skip thread.session.stop when the provider process is confirmed stopped.
+  // is still alive in RAM (live providerSessions, or legacy providerThreads idle).
+  // Conversely, when providerSessions is stopped/detached while historical
+  // providerThreads stays "idle", providerProcessState returns "stopped" so we
+  // skip thread.session.stop and avoid deadlocking connector rewrites.
   const procState = providerProcessState(thread);
   if (procState === "stopped") {
     return { restarted: false, reason: "already_stopped" };
