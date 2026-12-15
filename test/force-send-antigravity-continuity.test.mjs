@@ -245,7 +245,7 @@ test("Force-Send / Stop continuity: user_stop + continue on existing Antigravity
   assert.notEqual(turnStarts[0].message.text, ANTIGRAVITY_WARMUP_PROMPT);
 });
 
-test("Desktop / pairer restart on existing Antigravity conversation (new proxy port, already_stopped providerSession): updates mcp_config.json and continues directly with 0 READY warm-up", async (t) => {
+test("Desktop / pairer restart on existing Antigravity conversation (new proxy port, already_stopped providerSession): updates mcp_config.json, preserves context (0 stops, 0 freshProviderContext), and gates real turn on tools/list readiness", async (t) => {
   const { home, workspace } = makeBotWorkspace(t, "desktop-restart-ag-");
   const threadId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
@@ -268,7 +268,24 @@ test("Desktop / pairer restart on existing Antigravity conversation (new proxy p
   const oldUrl = JSON.parse(fs.readFileSync(path.join(workspace, ANTIGRAVITY_FILE), "utf8")).mcpServers.jack.serverUrl;
 
   // Desktop restarts -> new proxy on a different loopback port, empty warmAntigravityThreads.
-  const newProxy = createAntigravityMcpProxy();
+  const newProxy = createAntigravityMcpProxy({
+    fetchImpl: async (_url, init) => {
+      const msg = JSON.parse(init.body);
+      if (msg.method === "notifications/initialized") {
+        return new Response(null, { status: 204, headers: { "Mcp-Session-Id": "up-new" } });
+      }
+      if (msg.method === "tools/list") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "talk_post" }] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-new" },
+        });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-new" },
+      });
+    },
+  });
   t.after(() => newProxy.close());
   await newProxy.ensureStarted();
 
@@ -294,6 +311,7 @@ test("Desktop / pairer restart on existing Antigravity conversation (new proxy p
   });
 
   const dispatchedCommands = [];
+  let toolsListReadyAtRealDispatch = false;
   const client = {
     protocolVersion: V2_PROTOCOL,
     protocol: async () => V2_PROTOCOL,
@@ -302,8 +320,47 @@ test("Desktop / pairer restart on existing Antigravity conversation (new proxy p
     threadShell: async () => shellSummary,
     threadDetailBounded: async () => detail,
     thread: async () => threadDetailToV1(detail, threadId),
+    turnResult: async ({ threadId: tid, messageId, turnCommandId }) => ({
+      threadId: tid,
+      messageId,
+      turnCommandId,
+      turnId: `run-${turnCommandId}`,
+      assistantMessageId: `asst-${turnCommandId}`,
+      instanceId: "antigravity",
+      model: AG.model,
+      effort: "high",
+      state: "succeeded",
+      outputText: "READY",
+    }),
     dispatch: async (cmd) => {
       dispatchedCommands.push(cmd);
+      if (cmd.type === "thread.turn.start" && cmd.message?.text === ANTIGRAVITY_WARMUP_PROMPT) {
+        // Fresh `antigravity acp` spawns after Desktop restart (`session/resume`) and
+        // asynchronously completes initialize -> notifications/initialized -> tools/list on newProxy.
+        setTimeout(async () => {
+          const entry = newProxy.entryFor(workspace, "jack");
+          if (!entry) return;
+          const initRes = await fetch(entry.serverUrl, {
+            method: "POST",
+            headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+          });
+          const sid = initRes.headers.get("mcp-session-id");
+          if (!initRes.ok || !sid) return;
+          await fetch(entry.serverUrl, {
+            method: "POST",
+            headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+            body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          });
+          await fetch(entry.serverUrl, {
+            method: "POST",
+            headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+          });
+        }, 25);
+      } else if (cmd.type === "thread.turn.start") {
+        toolsListReadyAtRealDispatch = newProxy.hasObservedToolsList(workspace, { serverName: "jack" });
+      }
       return { sequence: dispatchedCommands.length, protocol: V2_PROTOCOL };
     },
   };
@@ -312,6 +369,10 @@ test("Desktop / pairer restart on existing Antigravity conversation (new proxy p
     client,
     workspaceHome: home,
     antigravityProxy: newProxy,
+    antigravityWarmupTimeoutMs: 2_000,
+    antigravityWarmupPollMs: 5,
+    antigravityDiscoveryWaitMs: 500,
+    antigravityToolsSettleMs: 0,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: continueThread,
   });
@@ -334,8 +395,12 @@ test("Desktop / pairer restart on existing Antigravity conversation (new proxy p
     "already-stopped session must not dispatch thread.session.stop",
   );
   const turnStarts = dispatchedCommands.filter((c) => c.type === "thread.turn.start");
-  assert.equal(turnStarts.length, 1, "existing conversation must NOT inject synthetic READY warm-up after restart");
-  assert.equal(turnStarts[0].message.text, "Continue after Desktop restart");
+  assert.equal(turnStarts.length, 2, "stopped session runs hidden READY warm-up on session/resume before real prompt so MCP tools/list completes");
+  assert.equal(turnStarts[0].message.text, ANTIGRAVITY_WARMUP_PROMPT);
+  assert.equal(turnStarts[0].freshProviderContext, undefined, "warm-up must NOT wipe conversation context");
+  assert.equal(turnStarts[1].message.text, "Continue after Desktop restart");
+  assert.equal(turnStarts[1].freshProviderContext, undefined, "real turn must NOT wipe conversation context");
+  assert.equal(toolsListReadyAtRealDispatch, true, "real turn dispatched ONLY AFTER newProxy observed tools/list");
 });
 
 test("orchestrate.mjs + t3-v2.mjs: interrupted/cancelled V2 run maps to session.status 'stopped' (never 'error') so thread.continue dispatches 0 thread.session.stop", async () => {

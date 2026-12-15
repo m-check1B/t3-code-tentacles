@@ -24,7 +24,7 @@ import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { requireContinueSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
-import { isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, providerProcessState, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { hasAuthoritativeLiveProviderSession, isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, providerProcessState, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -62,6 +62,7 @@ const MAX_PENDING_TURN_IDENTITIES = 256;
 const MAX_TURN_GENERATIONS = 512;
 const DEFAULT_ANTIGRAVITY_IDLE_TTL_MS = 90_000;
 const DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS = 4_000;
+const DEFAULT_ANTIGRAVITY_TOOLS_SETTLE_MS = 50;
 const FRESH_TURN_BUSY_REFUSAL = "Thread already has an active turn; wait for it to finish or stop it before starting a fresh turn";
 const UNRESOLVED_WARMUP_REFUSAL = "Previous Antigravity session warm-up is still active; wait for it to finish or stop it before starting another turn";
 const ANTIGRAVITY_WARMUP_FAILED_REFUSAL = "Antigravity session warm-up failed; try again";
@@ -485,6 +486,7 @@ export class LoopbackRuntimeAdapter {
     antigravityWarmupPollMs = 500,
     antigravityIdleTtlMs = DEFAULT_ANTIGRAVITY_IDLE_TTL_MS,
     antigravityDiscoveryWaitMs = DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS,
+    antigravityToolsSettleMs = DEFAULT_ANTIGRAVITY_TOOLS_SETTLE_MS,
     requireAntigravityMcpDiscovery = true,
     projectRootsTtlMs = 300_000,
     now = Date.now,
@@ -539,6 +541,7 @@ export class LoopbackRuntimeAdapter {
     this.antigravityWarmupPollMs = antigravityWarmupPollMs;
     this.antigravityIdleTtlMs = antigravityIdleTtlMs;
     this.antigravityDiscoveryWaitMs = antigravityDiscoveryWaitMs;
+    this.antigravityToolsSettleMs = antigravityToolsSettleMs;
     this.requireAntigravityMcpDiscovery = requireAntigravityMcpDiscovery !== false;
     this.projectRootsTtlMs = projectRootsTtlMs;
     this.now = now;
@@ -936,12 +939,25 @@ export class LoopbackRuntimeAdapter {
       this.clearAntigravityWarm(threadId);
       return true;
     }
-    // Existing Antigravity conversation with prior turns (and not errored or
-    // restarted by a genuine plugin change): NEVER inject a synthetic READY
-    // warm-up turn on continuation, after user Stop / Force-Send, or after
-    // a desktop app / pairer restart.
+    const procState = providerProcessState(thread);
+    // KRA-11571: When the underlying `antigravity acp` process has exited
+    // (e.g. T3's 2-minute idle `session/close` or Desktop/T3 restart), T3 WILL
+    // spawn a fresh process and fire `session/resume` -> `session/prompt` ~19ms
+    // later while remote MCP `initialize -> tools/list` takes ~400ms. Even on
+    // existing conversations with prior turns, treat a stopped process as cold
+    // so warm-up runs `session/resume` (preserving context) and gates the real
+    // prompt until remote `tools/list` completes.
+    if (procState === "stopped") {
+      this.clearAntigravityWarm(threadId);
+      return true;
+    }
+    // Existing Antigravity conversation whose OS provider process is authoritatively
+    // LIVE in T3 V2 (`providerSessions` active/running/ready/idle, not errored or
+    // plugin-restarted): NEVER inject a synthetic READY warm-up turn on continuation
+    // or after user Stop / Force-Send — no `session/resume` will happen and its
+    // MCP tool table is already loaded in RAM.
     const hasPriorTurns = Array.isArray(thread.messages) && thread.messages.length > 0;
-    if (hasPriorTurns && session.status !== "error") {
+    if (hasPriorTurns && session.status !== "error" && hasAuthoritativeLiveProviderSession(thread)) {
       const ws = workspace ?? this.warmAntigravityMeta.get(threadId)?.workspace
         ?? (typeof thread.worktreePath === "string" ? thread.worktreePath : null);
       this.markAntigravityWarm(threadId, { workspace: ws });
@@ -956,20 +972,15 @@ export class LoopbackRuntimeAdapter {
       this.clearAntigravityWarm(threadId);
       return true;
     }
-    // P1-21: When Jack MCP tools are required, require observed inbound discovery
-    // (initialize / tools/list) on the current loopback proxy instance.
+    // P1-21 + KRA-11571: When Jack MCP tools are required, require observed inbound
+    // `tools/list` completion on the current loopback proxy instance.
     if (requiredServerName && this.requireAntigravityMcpDiscovery
       && typeof this.antigravityProxy?.hasObservedDiscovery === "function") {
       const ws = workspace ?? meta?.workspace ?? (typeof thread.worktreePath === "string" ? thread.worktreePath : null);
-      if (!ws || !this.antigravityProxy.hasObservedDiscovery(ws, { serverName: requiredServerName })) {
+      if (!ws || !this.antigravityProxy.hasObservedDiscovery(ws, { serverName: requiredServerName, requireToolsList: true })) {
         this.clearAntigravityWarm(threadId);
         return true;
       }
-    }
-    const procState = providerProcessState(thread);
-    if (procState === "stopped") {
-      this.clearAntigravityWarm(threadId);
-      return true;
     }
     if (isV2Thread(thread)) {
       if (procState === "live") {
@@ -1053,6 +1064,10 @@ export class LoopbackRuntimeAdapter {
       throw new Error("Antigravity warm-up did not establish fresh provider context");
     }
     const deadline = Date.now() + this.antigravityWarmupTimeoutMs;
+    const sleep = async (ms) => {
+      if (signal?.aborted || !Number.isFinite(ms) || ms <= 0) return;
+      try { await delay(ms, undefined, { signal }); } catch {}
+    };
     const verifyDiscovery = async (discoveryDeadline = deadline) => {
       if (!requiredServerName
         || !this.requireAntigravityMcpDiscovery
@@ -1062,22 +1077,34 @@ export class LoopbackRuntimeAdapter {
       }
       const remaining = Math.max(0, discoveryDeadline - Date.now());
       const waitMs = Math.min(this.antigravityDiscoveryWaitMs, remaining);
-      return await this.antigravityProxy.waitForDiscovery(workspace, {
+      const observed = await this.antigravityProxy.waitForDiscovery(workspace, {
         serverName: requiredServerName,
         minGeneration: minDiscoveryGeneration,
+        requireToolsList: true,
         timeoutMs: waitMs,
         signal,
       });
+      if (!observed || signal?.aborted) return false;
+      // KRA-11571: Give `antigravity acp` a brief bounded settle window after
+      // `tools/list` flushes over loopback so its MCP client finishes parsing
+      // and registering all tools before the real `session/prompt` fires.
+      if (Number.isFinite(this.antigravityToolsSettleMs) && this.antigravityToolsSettleMs > 0
+        && typeof this.antigravityProxy?.toolsListAgeMs === "function") {
+        const ageMs = this.antigravityProxy.toolsListAgeMs(workspace, { serverName: requiredServerName });
+        const settleNeeded = ageMs === null ? 0 : Math.max(0, this.antigravityToolsSettleMs - ageMs);
+        const settleWaitMs = Math.min(settleNeeded, Math.max(0, discoveryDeadline - Date.now()));
+        if (settleWaitMs > 0) {
+          await sleep(settleWaitMs);
+          if (signal?.aborted) return false;
+        }
+      }
+      return true;
     };
     if (!canTurnResult && !canReadThread) {
       const discoveryObserved = await verifyDiscovery(deadline);
       if (signal?.aborted) throw new Error("Antigravity session warm-up cancelled");
       return { warmed: discoveryObserved, discoveryObserved, freshProof: null };
     }
-    const sleep = async (ms) => {
-      if (signal?.aborted) return;
-      try { await delay(ms, undefined, { signal }); } catch {}
-    };
     let isNativeV2 = false;
     if (canTurnResult
       && typeof this.client.request === "function"
@@ -1701,8 +1728,7 @@ export class LoopbackRuntimeAdapter {
               // Keep fail-closed cold = true if the full read fails.
             }
           }
-          if (!busy && !moveFreshToWarmup && !cold && sessionStopped
-            && !(Array.isArray(scoped.thread?.messages) && scoped.thread.messages.length > 0)) {
+          if (!busy && !moveFreshToWarmup && !cold && sessionStopped) {
             cold = true;
           }
           if (moveFreshToWarmup || cold) {
@@ -2331,9 +2357,9 @@ export class LoopbackRuntimeAdapter {
         this.antigravityProxy?.revokeGeneration?.(turnGen.workspace, turnGen.generation);
         this.turnGenerations.delete(identityKey);
       }
-      if (result.instanceId === "antigravity" && this.warmAntigravityThreads.has(input.threadId)) {
+      if (turnGen && result.instanceId === "antigravity" && this.warmAntigravityThreads.has(input.threadId)) {
         this.markAntigravityWarm(input.threadId, {
-          workspace: this.warmAntigravityMeta.get(input.threadId)?.workspace ?? turnGen?.workspace ?? null,
+          workspace: this.warmAntigravityMeta.get(input.threadId)?.workspace ?? turnGen.workspace ?? null,
         });
       }
     }

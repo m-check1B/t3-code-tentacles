@@ -360,14 +360,28 @@ test("P1-21 (KRA-11503) & P1-23: cold-resume requires real Jack MCP discovery ha
   t.after(() => mockProxy.close());
 
   const triggerLazyDiscovery = (delayMs = 35) => {
-    setTimeout(() => {
+    setTimeout(async () => {
       const entry = mockProxy.entryFor(workspace, "jack");
       if (!entry) return;
-      void fetch(entry.serverUrl, {
-        method: "POST",
-        headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-      }).catch(() => {});
+      try {
+        const initRes = await fetch(entry.serverUrl, {
+          method: "POST",
+          headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+        });
+        const sid = initRes.headers.get("mcp-session-id");
+        if (!initRes.ok || !sid) return;
+        await fetch(entry.serverUrl, {
+          method: "POST",
+          headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        });
+        await fetch(entry.serverUrl, {
+          method: "POST",
+          headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        });
+      } catch {}
     }, delayMs);
   };
 
@@ -414,7 +428,8 @@ test("P1-21 (KRA-11503) & P1-23: cold-resume requires real Jack MCP discovery ha
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 10,
     antigravityIdleTtlMs: 90_000,
-    antigravityDiscoveryWaitMs: 120,
+    antigravityDiscoveryWaitMs: 250,
+    antigravityToolsSettleMs: 0,
     now: () => clock,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     originateImpl: async (_client, params) => {
@@ -434,7 +449,7 @@ test("P1-21 (KRA-11503) & P1-23: cold-resume requires real Jack MCP discovery ha
           },
         });
       }
-      dispatched.push({ op: "continue", message: params.message, at: Date.now(), discoveryAtDispatch: mockProxy.hasObservedDiscovery(workspace, { serverName: "jack" }) });
+      dispatched.push({ op: "continue", message: params.message, at: Date.now(), discoveryAtDispatch: mockProxy.hasObservedToolsList(workspace, { serverName: "jack" }) });
       if (params.message === ANTIGRAVITY_WARMUP_PROMPT) {
         warmupAttemptCount += 1;
         if (discoveryBehavior === "delayed_ok") {
@@ -491,7 +506,7 @@ test("P1-21 (KRA-11503) & P1-23: cold-resume requires real Jack MCP discovery ha
   });
   const genPulse2 = mockProxy.generationFor(workspace);
   assert.ok(genPulse2 > genBeforePulse2);
-  assert.equal(mockProxy.hasObservedDiscovery(workspace, { serverName: "jack", minGeneration: genPulse2 }), true);
+  assert.equal(mockProxy.hasObservedToolsList(workspace, { serverName: "jack", minGeneration: genPulse2 }), true);
   assert.deepEqual(dispatched.slice(-2).map((d) => d.message), [ANTIGRAVITY_WARMUP_PROMPT, "Pulse 2 after 15m idle"]);
 
   // 4. P1-23 recovery: Attempt 0 returns READY without Jack discovery -> stops session + 1 recovery warm-up discovers Jack -> dispatches real prompt!

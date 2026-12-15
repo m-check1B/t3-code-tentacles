@@ -537,6 +537,28 @@ export function providerProcessState(thread) {
   return "unknown";
 }
 
+/**
+ * Returns true only when T3 V2 positively reports a live OS provider session
+ * (`providerSessions` / `providerSessionStatus`), not merely a historical
+ * `providerThreads` `"idle"` row that survives `session/close` (KRA-11571).
+ */
+export function hasAuthoritativeLiveProviderSession(thread) {
+  if (!isRecord(thread) || !isV2Thread(thread)) return false;
+  const session = isRecord(thread.session) ? thread.session : null;
+  const hasActiveRun = Boolean(session && (session.activeTurnId != null || session.status === "running" || session.status === "starting"));
+  const instanceId = session?.providerInstanceId ?? thread.modelSelection?.instanceId ?? null;
+  if (Array.isArray(thread.providerSessions)) {
+    if (hasActiveRun) return true;
+    const candidates = selectProviderSessions(thread.providerSessions, thread.providerThreads, instanceId);
+    return candidates.some(isProviderSessionLive);
+  }
+  if (typeof session?.providerSessionStatus === "string") {
+    if (hasActiveRun) return true;
+    return LIVE_PROVIDER_SESSION_STATUS_SET.has(session.providerSessionStatus);
+  }
+  return false;
+}
+
 function v1Thread(thread, { status, activeRunId, lastError, pendingKinds, updatedAt, providerThreadStatus = undefined }) {
   const rawProviderSessionStatus = typeof thread.providerSession?.status === "string" && thread.providerSession.status !== ""
     ? thread.providerSession.status

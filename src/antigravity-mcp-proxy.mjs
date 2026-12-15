@@ -144,6 +144,45 @@ function sanitizeContentType(raw) {
   return "application/json";
 }
 
+function isSuccessfulToolsListResponse(contentType, responseBody) {
+  const text = Buffer.isBuffer(responseBody) ? responseBody.toString("utf8") : String(responseBody ?? "");
+  if (contentType === "text/event-stream") {
+    let sawResult = false;
+    let sawError = false;
+    let dataLines = [];
+    const flushEvent = () => {
+      if (dataLines.length === 0) return;
+      const payload = dataLines.join("\n").trim();
+      dataLines = [];
+      if (!payload || payload === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(payload);
+        if (isPlainObject(parsed)) {
+          if (Object.hasOwn(parsed, "error") && parsed.error != null) sawError = true;
+          else if (Object.hasOwn(parsed, "result")) sawResult = true;
+        }
+      } catch {}
+    };
+    for (const rawLine of text.split(/\r?\n/)) {
+      if (rawLine === "") {
+        flushEvent();
+      } else if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    flushEvent();
+    return sawResult && !sawError;
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!isPlainObject(parsed)) return false;
+    if (Object.hasOwn(parsed, "error") && parsed.error != null) return false;
+    return Object.hasOwn(parsed, "result");
+  } catch {
+    return false;
+  }
+}
+
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const body = Buffer.from(JSON.stringify(payload), "utf8");
@@ -157,7 +196,7 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   } catch {}
 }
 
-function sendBuffer(res, statusCode, contentType, body, extraHeaders = {}) {
+function sendBuffer(res, statusCode, contentType, body, extraHeaders = {}, onSent = null) {
   if (res.writableEnded || res.destroyed) return;
   try {
     res.writeHead(statusCode, {
@@ -166,7 +205,12 @@ function sendBuffer(res, statusCode, contentType, body, extraHeaders = {}) {
       ...extraHeaders,
     });
     res.end(body);
-  } catch {}
+  } catch {
+    return;
+  }
+  if (!res.destroyed && typeof onSent === "function") {
+    try { onSent(); } catch {}
+  }
 }
 
 function sendEmpty(res, statusCode, extraHeaders = {}) {
@@ -330,6 +374,9 @@ function clearRouteState(route) {
   route.lastDiscoveryAt = null;
   route.lastDiscoveryGeneration = null;
   route.lastDiscoveryMethod = null;
+  route.lastToolsListAt = null;
+  route.lastToolsListGeneration = null;
+  route.toolsListCount = 0;
   for (const session of route.sessions.values()) {
     session.deleted = true;
     session.upstreamSid = null;
@@ -584,6 +631,9 @@ export class AntigravityMcpProxy {
           lastDiscoveryGeneration: null,
           lastDiscoveryMethod: null,
           discoveryCount: 0,
+          lastToolsListAt: null,
+          lastToolsListGeneration: null,
+          toolsListCount: 0,
         };
         wsMap.set(item.name, route);
         this._routesById.set(routeId, route);
@@ -633,22 +683,35 @@ export class AntigravityMcpProxy {
     return this.revokeGeneration(workspace, generation);
   }
 
-  _matchesDiscovery(route, minGeneration = null) {
-    if (!route || !route.active || route.lastDiscoveryAt === null) return false;
+  _matchesDiscovery(route, { minGeneration = null, requireToolsList = false } = {}) {
+    if (!route || !route.active) return false;
+    if (requireToolsList) {
+      if (route.lastToolsListAt === null) return false;
+      if (minGeneration !== null && (route.lastToolsListGeneration === null || route.lastToolsListGeneration < minGeneration)) {
+        return false;
+      }
+      return true;
+    }
+    if (route.lastDiscoveryAt === null) return false;
     if (minGeneration !== null && (route.lastDiscoveryGeneration === null || route.lastDiscoveryGeneration < minGeneration)) {
       return false;
     }
     return true;
   }
 
-  hasObservedDiscovery(workspace, { serverName = "jack", serverNames = null, minGeneration = null } = {}) {
+  hasObservedDiscovery(workspace, { serverName = "jack", serverNames = null, minGeneration = null, requireToolsList = false } = {}) {
     if (typeof workspace !== "string" || !workspace.trim()) return false;
     const wsMap = this._workspaceRoutes.get(path.resolve(workspace));
     if (!wsMap) return false;
+    const matchOpts = { minGeneration, requireToolsList: requireToolsList === true };
     if (Array.isArray(serverNames) && serverNames.length > 0) {
-      return serverNames.every((name) => this._matchesDiscovery(wsMap.get(name), minGeneration));
+      return serverNames.every((name) => this._matchesDiscovery(wsMap.get(name), matchOpts));
     }
-    return this._matchesDiscovery(wsMap.get(serverName), minGeneration);
+    return this._matchesDiscovery(wsMap.get(serverName), matchOpts);
+  }
+
+  hasObservedToolsList(workspace, { serverName = "jack", serverNames = null, minGeneration = null } = {}) {
+    return this.hasObservedDiscovery(workspace, { serverName, serverNames, minGeneration, requireToolsList: true });
   }
 
   lastDiscoveryAt(workspace, { serverName = "jack" } = {}) {
@@ -658,8 +721,22 @@ export class AntigravityMcpProxy {
     return route.lastDiscoveryAt;
   }
 
-  waitForDiscovery(workspace, { serverName = "jack", minGeneration = null, timeoutMs = 4_000, signal = null } = {}) {
-    if (this.hasObservedDiscovery(workspace, { serverName, minGeneration })) {
+  lastToolsListAt(workspace, { serverName = "jack" } = {}) {
+    if (typeof workspace !== "string" || !workspace.trim()) return null;
+    const route = this._workspaceRoutes.get(path.resolve(workspace))?.get(serverName);
+    if (!route || !route.active) return null;
+    return route.lastToolsListAt;
+  }
+
+  toolsListAgeMs(workspace, { serverName = "jack" } = {}) {
+    const listedAt = this.lastToolsListAt(workspace, { serverName });
+    if (listedAt === null) return null;
+    return Math.max(0, this._now() - listedAt);
+  }
+
+  waitForDiscovery(workspace, { serverName = "jack", minGeneration = null, requireToolsList = false, timeoutMs = 4_000, signal = null } = {}) {
+    const needsToolsList = requireToolsList === true;
+    if (this.hasObservedDiscovery(workspace, { serverName, minGeneration, requireToolsList: needsToolsList })) {
       return Promise.resolve(true);
     }
     if (typeof workspace !== "string" || !workspace.trim() || signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -685,22 +762,35 @@ export class AntigravityMcpProxy {
         this._discoveryWaiters.delete(waiter);
         resolve(observed);
       };
-      const waiter = { wsKey, serverName, minGeneration, finish };
+      const waiter = { wsKey, serverName, minGeneration, requireToolsList: needsToolsList, finish };
       this._discoveryWaiters.add(waiter);
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
     });
   }
 
+  waitForToolsList(workspace, { serverName = "jack", minGeneration = null, timeoutMs = 4_000, signal = null } = {}) {
+    return this.waitForDiscovery(workspace, { serverName, minGeneration, requireToolsList: true, timeoutMs, signal });
+  }
+
   _recordDiscovery(route, method, generation) {
-    if (!route || !route.active || route.revoked) return;
-    route.lastDiscoveryAt = this._now();
+    if (!route || !route.active || route.revoked || route.generation !== generation) return;
+    const at = this._now();
+    route.lastDiscoveryAt = at;
     route.lastDiscoveryGeneration = generation;
     route.lastDiscoveryMethod = method;
     route.discoveryCount += 1;
+    const isToolsList = method === "tools/list";
+    if (isToolsList) {
+      route.lastToolsListAt = at;
+      route.lastToolsListGeneration = generation;
+      route.toolsListCount += 1;
+    }
     for (const waiter of [...this._discoveryWaiters]) {
       if (waiter.wsKey === route.workspaceKey
         && waiter.serverName === route.serverName
+        && (!waiter.requireToolsList || isToolsList)
         && (waiter.minGeneration === null || generation >= waiter.minGeneration)) {
         waiter.finish(true);
       }
@@ -951,7 +1041,7 @@ export class AntigravityMcpProxy {
     const isRequest = hasRequestId(message);
     const errorId = isRequest ? message.id : null;
     const isInitialize = message.method === "initialize";
-    const isDiscoveryMethod = isInitialize || message.method === "tools/list";
+    const isToolsList = message.method === "tools/list";
     const rawLocalSid = req.headers["mcp-session-id"];
     const localSid = typeof rawLocalSid === "string" && rawLocalSid.trim() ? rawLocalSid.trim() : null;
 
@@ -1038,14 +1128,15 @@ export class AntigravityMcpProxy {
         deleted: false,
       });
 
-      this._recordDiscovery(route, "initialize", requestGeneration);
-
       return sendBuffer(
         res,
         response.status,
         sanitizeContentType(response.headers?.get?.("content-type")),
         responseBody,
         { "Mcp-Session-Id": newLocalSid },
+        () => {
+          if (isSameGeneration()) this._recordDiscovery(route, "initialize", requestGeneration);
+        },
       );
     }
 
@@ -1090,13 +1181,18 @@ export class AntigravityMcpProxy {
       }
 
       if (!isSameGeneration()) return sendGenerationRejected();
-      if (isDiscoveryMethod) this._recordDiscovery(route, message.method, requestGeneration);
+      const contentType = sanitizeContentType(response.headers?.get?.("content-type"));
+      const recordToolsList = isToolsList && isSuccessfulToolsListResponse(contentType, responseBody);
 
       return sendBuffer(
         res,
         response.status,
-        sanitizeContentType(response.headers?.get?.("content-type")),
+        contentType,
         responseBody,
+        {},
+        recordToolsList ? () => {
+          if (isSameGeneration()) this._recordDiscovery(route, "tools/list", requestGeneration);
+        } : null,
       );
     }
 
@@ -1223,14 +1319,20 @@ export class AntigravityMcpProxy {
 
     if (!sessionStillLive()) return sendUnknownSession();
     if (!isSameGeneration()) return sendGenerationRejected();
-    if (isDiscoveryMethod) this._recordDiscovery(route, message.method, requestGeneration);
+    const contentType = sanitizeContentType(response.headers?.get?.("content-type"));
+    const recordToolsList = isToolsList && isSuccessfulToolsListResponse(contentType, responseBody);
 
     return sendBuffer(
       res,
       response.status,
-      sanitizeContentType(response.headers?.get?.("content-type")),
+      contentType,
       responseBody,
       { "Mcp-Session-Id": localSid },
+      recordToolsList ? () => {
+        if (sessionStillLive() && isSameGeneration()) {
+          this._recordDiscovery(route, "tools/list", requestGeneration);
+        }
+      } : null,
     );
   }
 }
