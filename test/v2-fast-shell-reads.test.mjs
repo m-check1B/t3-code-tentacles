@@ -678,14 +678,31 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
       if (payload.text === ANTIGRAVITY_WARMUP_PROMPT) {
         warmupRun = run;
         warmupShellPolls = 0;
-        // Simulate real agy acp lazy MCP discovery handshake hitting the loopback proxy during warm-up.
+        // Simulate real agy acp lazy MCP discovery handshake (initialize -> notifications/initialized -> tools/list)
+        // hitting the loopback proxy during warm-up.
         const jackEntry = adapterRef?.antigravityProxy?.entryFor(ws, "jack");
         if (jackEntry) {
-          void fetch(jackEntry.serverUrl, {
-            method: "POST",
-            headers: { Authorization: jackEntry.headers.Authorization, "Content-Type": "application/json" },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-          }).catch(() => {});
+          void (async () => {
+            try {
+              const initRes = await fetch(jackEntry.serverUrl, {
+                method: "POST",
+                headers: { Authorization: jackEntry.headers.Authorization, "Content-Type": "application/json" },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+              });
+              const sid = initRes.headers.get("mcp-session-id");
+              if (!initRes.ok || !sid) return;
+              await fetch(jackEntry.serverUrl, {
+                method: "POST",
+                headers: { Authorization: jackEntry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+                body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+              });
+              await fetch(jackEntry.serverUrl, {
+                method: "POST",
+                headers: { Authorization: jackEntry.headers.Authorization, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+              });
+            } catch {}
+          })();
         }
       } else {
         messages.push({ id: `asst-${runId}`, role: "assistant", runId, text: "Real answer", streaming: false });
@@ -696,10 +713,22 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
 
   const { createAntigravityMcpProxy } = await import("../src/antigravity-mcp-proxy.mjs");
   const mockProxy = createAntigravityMcpProxy({
-    fetchImpl: async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26" } }), {
-      status: 200,
-      headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-1" },
-    }),
+    fetchImpl: async (_url, init) => {
+      const msg = JSON.parse(init.body);
+      if (msg.method === "notifications/initialized") {
+        return new Response(null, { status: 204, headers: { "Mcp-Session-Id": "up-1" } });
+      }
+      if (msg.method === "tools/list") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "routines_list" }] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-1" },
+        });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": "up-1" },
+      });
+    },
   });
   const adapter = new LoopbackRuntimeAdapter({
     client,
@@ -707,6 +736,7 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
     antigravityProxy: mockProxy,
     antigravityWarmupTimeoutMs: 2_000,
     antigravityWarmupPollMs: 5,
+    antigravityToolsSettleMs: 0,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: continueThread,
   });
