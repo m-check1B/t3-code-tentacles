@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { requireLoopbackUrl } from "./config.mjs";
@@ -17,6 +18,11 @@ export const ANTIGRAVITY_COLD_START_WARMUP_MODEL = "gemini-4-neon";
 export const ANTIGRAVITY_COLD_START_WARMUP_TITLE = "Antigravity session warmup";
 export const ANTIGRAVITY_COLD_START_WARMUP_PROMPT = "Reply OK";
 const ANTIGRAVITY_WARMUP_CLAIM_TAG = "antigravity:cold-start-warmup";
+const ANTIGRAVITY_RECOVERY_TAG = "antigravity:sign-in-recovery";
+const RECOVERY_SPACING_MS = 60_000;
+const RECOVERY_WINDOW_MS = 30 * 60_000;
+const RECOVERY_SLOTS = 3;
+const LOCK_STATES = new Set(["locked", "unlocked", "unknown"]);
 
 // Synthetic warm-up turn prompt sent once on a cold Antigravity session with
 // Jack MCP tools so `antigravity acp` discovers `.agents/plugins/jack-tools`
@@ -320,12 +326,18 @@ export function hasLocalAntigravityCredentials({ t3Home, settings, provider, env
  * installed, healthy (no managed-runtime repair error), and allowed by policy.
  */
 export function needsAntigravityColdStartWarmup(config, { settings, serverVersion } = {}) {
+  return antigravityStuckWithAuth(config, "unknown", { settings, serverVersion });
+}
+
+// The shared gate: one enabled, installed, healthy, supported, policy-allowed
+// Antigravity in `warning` with no models and exactly `authStatus`.
+function antigravityStuckWithAuth(config, authStatus, { settings, serverVersion } = {}) {
   const configProvider = findUniqueAntigravityProvider(config);
   if (!configProvider) return false;
   if (!isAntigravityEnabled(configProvider, settings)) return false;
   if (configProvider.installed !== true) return false;
   if (configProvider.status !== "warning") return false;
-  if (configProvider.auth?.status !== "unknown") return false;
+  if (configProvider.auth?.status !== authStatus) return false;
   if (Array.isArray(configProvider.models) && configProvider.models.length > 0) return false;
   if (repairCode(configProvider)) return false;
   const version = serverVersion ?? (typeof config?.environment?.serverVersion === "string" ? config.environment.serverVersion : null);
@@ -475,6 +487,91 @@ async function joinInFlight(entry, signal, fallbackConfig) {
   } finally {
     if (onAbort && signal) signal.removeEventListener("abort", onAbort);
     decrement();
+  }
+}
+
+/**
+ * Reads `IOConsoleLocked` from the macOS registry root. Resolves "locked",
+ * "unlocked", or "unknown" on any error, timeout, or another OS; never rejects.
+ */
+export function readConsoleLockState({ platform = process.platform, execFileImpl = execFile } = {}) {
+  if (platform !== "darwin") return Promise.resolve("unknown");
+  return new Promise((resolve) => {
+    try {
+      execFileImpl("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], { timeout: 1_000, maxBuffer: 1024 * 1024, encoding: "utf8" }, (error, stdout) => {
+        const match = error ? null : /<key>IOConsoleLocked<\/key>\s*<(true|false)\/>/.exec(String(stdout));
+        resolve(match ? (match[1] === "true" ? "locked" : "unlocked") : "unknown");
+      });
+    } catch {
+      resolve("unknown");
+    }
+  });
+}
+
+// At most 3 attempts per 30 minutes, 1 minute apart, per lock-state bucket, so
+// attempts that fail on a locked Mac never use up the ones needed after unlock.
+function claimRecoveryAttempt(claim, bucket) {
+  if (!claim(`${ANTIGRAVITY_RECOVERY_TAG}:${bucket}:spacing`, RECOVERY_SPACING_MS)) return false;
+  for (let slot = 0; slot < RECOVERY_SLOTS; slot += 1) {
+    if (claim(`${ANTIGRAVITY_RECOVERY_TAG}:${bucket}:slot${slot}`, RECOVERY_WINDOW_MS)) return true;
+  }
+  return false;
+}
+
+/**
+ * KRA-11829: recovers the sticky `unauthenticated` Antigravity state T3 leaves
+ * after a transient sign-in failure, with T3's own zero-token
+ * `server.refreshProviders { refreshModels: true }`. Sends no model turn.
+ * Returns `{ config, outcome }`; `config` changes only when T3 reports the lab
+ * ready, authenticated and with models. `claim(key, intervalMs)` is the
+ * caller's cross-process cooldown claim; without it nothing is attempted.
+ */
+export async function recoverAntigravitySignIn(client, {
+  config,
+  settings,
+  serverVersion,
+  remoteAccess = false,
+  claim,
+  lockState = readConsoleLockState,
+  waitBudgetMs = 3_000,
+  refreshTimeoutMs = 95_000,
+} = {}) {
+  const skipped = { config, outcome: "skipped" };
+  if (remoteAccess !== false || typeof claim !== "function" || typeof client?.refreshProvider !== "function"
+    || typeof client?.rpc !== "function" || !antigravityStuckWithAuth(config, "unauthenticated", { settings, serverVersion })) return skipped;
+  let store;
+  try {
+    store = getInFlightStore(client);
+  } catch {
+    return skipped;
+  }
+  const key = store.key(ANTIGRAVITY_RECOVERY_TAG);
+  let run = store.map.get(key);
+  if (!run) {
+    // Not bound to any caller's abort signal: T3 caps the call at 90 s itself.
+    run = (async () => {
+      const bucket = await lockState();
+      if (!claimRecoveryAttempt(claim, LOCK_STATES.has(bucket) ? bucket : "unknown")) return { config, outcome: "cooldown" };
+      try {
+        await client.refreshProvider(ANTIGRAVITY_INSTANCE_ID, { refreshModels: true, timeoutMs: refreshTimeoutMs });
+      } catch {
+        return { config, outcome: "failed" };
+      }
+      const fresh = await client.rpc("server.getConfig", {});
+      const provider = findUniqueAntigravityProvider(fresh);
+      if (provider?.status === "ready" && provider.auth?.status === "authenticated"
+        && Array.isArray(provider.models) && provider.models.length > 0) return { config: fresh, outcome: "healed" };
+      return { config, outcome: provider?.auth?.status === "unauthenticated" ? "sign_in_required" : "failed" };
+    })().catch(() => ({ config, outcome: "failed" })).finally(() => store.map.delete(key));
+    store.map.set(key, run);
+  }
+  let timer;
+  const budget = new Promise((resolve) => { timer = setTimeout(resolve, waitBudgetMs, null); });
+  try {
+    const result = await Promise.race([run, budget]);
+    return result ?? { config, outcome: "pending" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

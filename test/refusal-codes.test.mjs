@@ -155,3 +155,43 @@ test("KRA-10870 part 2: doctor-status advertises refusalCodes v1 next to the oth
   const bare = new RemoteRpcShim({ doctorStatus: async () => ({ product: "Tentacles" }) });
   assert.equal((await bare.handle(request("doctor-status"))).result.capabilities, undefined);
 });
+
+test("KRA-11829: a T3 that is running but silent is t3.unresponsive, kept apart from t3.unreachable", async () => {
+  const cases = [
+    [new Error("T3 RPC server.getConfig timed out after 15000ms"), "t3.unresponsive"],
+    [new Error("T3 RPC orchestration.dispatchCommand timed out after 95000ms"), "t3.unresponsive"],
+    [new DOMException("The operation was aborted due to timeout", "TimeoutError"), "t3.unresponsive"],
+    [new Error("T3 RPC server.getConfig websocket failed"), "t3.unreachable"],
+    [Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }), "t3.unreachable"],
+    // Near misses and other deadlines stay unknown, with none of their text.
+    [new Error("T3 RPC server.getConfig timed out after 15000ms: SECRET"), "unknown"],
+    [new DOMException("Doctor deadline exceeded", "TimeoutError"), "unknown"],
+    [new DOMException("The operation was aborted due to timeout", "AbortError"), "unknown"],
+  ];
+  for (const [error, code] of cases) {
+    const logged = [];
+    const reply = await new RemoteRpcShim(throwing(error), { onRefusal: (refusal) => logged.push(refusal) }).handle(request("originate"));
+    assert.deepEqual(reply.error, UNAVAILABLE);
+    assert.deepEqual(logged, [{ method: "originate", code, text: REFUSALS[code] }], error.message);
+  }
+  assert.notEqual(REFUSALS["t3.unresponsive"], REFUSALS["t3.unreachable"]);
+  // The real timeout text from T3Client still has this exact shape.
+  const client = fs.readFileSync(new URL("../src/t3-client.mjs", import.meta.url), "utf8");
+  assert.ok(client.includes("new Error(`T3 RPC ${tag} timed out after ${timeoutMs}ms`)"));
+});
+
+test("KRA-11829: a connector restart waits up to 15 s for T3 to stop the session, not 5 s", async (t) => {
+  const { restartIdleSession } = await import("../src/bridge.mjs");
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const threadId = "cccccccc-cccc-4ccc-8ccc-000000000001";
+  let stoppedAt = null;
+  // A V1 thread that stays running: each read moves the clock 4 s.
+  const client = {
+    protocolVersion: 1,
+    thread: async () => { t.mock.timers.tick(4_000); return { thread: { id: threadId, session: { status: stoppedAt === null ? "ready" : "running" } } }; },
+    dispatch: async (command) => { assert.equal(command.type, "thread.session.stop"); stoppedAt = Date.now(); },
+  };
+  await assert.rejects(restartIdleSession(client, threadId, "cmd-1"), /^Error: Timed out waiting for T3 projection: restartable session in thread /);
+  const waited = Date.now() - stoppedAt;
+  assert.ok(waited >= 15_000 && waited < 20_000, `waited ${waited}ms`);
+});

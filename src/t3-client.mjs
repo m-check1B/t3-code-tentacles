@@ -695,8 +695,9 @@ export class T3Client {
     return this.rpc("server.updateSettings", { patch });
   }
 
-  refreshProvider(instanceId, { timeoutMs = 30_000, signal } = {}) {
-    return this.rpc("server.refreshProviders", { instanceId }, { timeoutMs, signal });
+  refreshProvider(instanceId, { timeoutMs = 30_000, signal, refreshModels = false } = {}) {
+    return this.rpc("server.refreshProviders",
+      { instanceId, ...(refreshModels ? { refreshModels: true } : {}) }, { timeoutMs, signal });
   }
 }
 
