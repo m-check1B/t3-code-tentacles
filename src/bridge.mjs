@@ -63,6 +63,7 @@ import {
   antigravityRealTurnIds,
   antigravityWarmupKey,
   applyAntigravityState,
+  recoverAntigravitySignIn,
   warmupAntigravityIfUnchecked,
 } from "./antigravity.mjs";
 import { isV2Thread, nativeDeliveryAck, providerProcessState, T3RpcRejectedError, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
@@ -819,8 +820,9 @@ export async function restartIdleSession(client, threadId, turnCommandId) {
     return { restarted: false, reason: "already_stopped" };
   }
   await client.dispatch(threadSessionStop({ threadId, commandId: `connectors:${turnCommandId}` }));
+  // 15 s, not 5 s: a slow but healthy T3 stop was refused as t3.session_restart_timeout.
   await waitForRestartableSession(client, threadId, {
-    timeoutMs: 5_000,
+    timeoutMs: 15_000,
     requireProviderStopped: isV2 || isV2Thread(thread),
   });
   return { restarted: true, reason: "stopped_live_session" };
@@ -1940,6 +1942,9 @@ async function doctorReport(client, {
   antigravityWarmupTimeoutMs,
   antigravityWarmupPollMs,
   antigravityWarmupCleanupTimeoutMs,
+  antigravityLockState,
+  antigravityRecoveryWaitMs,
+  onLabHeal,
   policyShow = null,
   remoteAccess = false,
   signal,
@@ -1992,10 +1997,29 @@ async function doctorReport(client, {
     try { config = await withinDoctorDeadline(signal, () => client.rpc("server.getConfig", {}, { signal })); }
     catch { /* Keep the original fail-closed snapshot when the reread fails. */ }
   }
+  // KRA-11829: T3 keeps a transient sign-in failure as a sticky "unauthenticated";
+  // only its own refreshModels start clears it. The warmup below never applies then.
+  let recovery = { outcome: "skipped" };
+  if (!signal.aborted) {
+    try {
+      recovery = await recoverAntigravitySignIn(client, {
+        config,
+        settings,
+        remoteAccess,
+        claim: (key, intervalMs) => claimDoctorCooldown(client, key, now(), refreshDirectory, intervalMs),
+        ...(antigravityLockState !== undefined ? { lockState: antigravityLockState } : {}),
+        ...(antigravityRecoveryWaitMs !== undefined ? { waitBudgetMs: antigravityRecoveryWaitMs } : {}),
+      });
+      if (recovery.config && typeof recovery.config === "object") config = recovery.config;
+    } catch { recovery = { outcome: "failed" }; }
+    if (recovery.outcome !== "skipped") {
+      try { onLabHeal?.({ lab: ANTIGRAVITY_INSTANCE_ID, outcome: recovery.outcome }); } catch { /* A failing log never changes the report. */ }
+    }
+  }
   // Stock T3 Code starts Antigravity with auth.status === "unknown" and models: []
   // even after server.refreshProviders; only starting a session populates auth and
   // models. Warm up once per cooldown when local credentials already exist on disk.
-  if (!signal.aborted) {
+  if (!signal.aborted && recovery.outcome === "skipped") {
     try {
       const warmedConfig = await warmupAntigravityIfUnchecked(client, {
         config,

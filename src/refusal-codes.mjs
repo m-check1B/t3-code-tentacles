@@ -36,6 +36,7 @@ export const REFUSALS = Object.freeze({
   "model.fast_mode_twice": "This Cursor model already sets fast mode; use composer-2.5 with the fast-mode option, or composer-2.5-fast without it.",
   "tentacles.update": "Update Tentacles on this computer, then send again.",
   "t3.unreachable": "Start T3 Code (Beta) on this computer, then send again.",
+  "t3.unresponsive": "T3 Code on this computer is running but did not answer in time; send again, or restart T3 Code if it keeps happening.",
   "t3.session_restart_timeout": "T3 Code did not finish restarting this Talk's local session in time; send again.",
   "t3.projection_timeout": "T3 Code took too long to update this Talk's state; send again.",
   try_again: "This computer was busy as the turn started; send again.",
@@ -104,6 +105,7 @@ const BY_TEXT = new Map([
 const BY_SHAPE = [
   [/^[a-z-]{1,40} does not accept remote parameter \S{1,200}$/, "tentacles.update"],
   [/^T3 RPC [\w.:/-]{1,80} websocket failed$/, "t3.unreachable"],
+  [/^T3 RPC [\w.:/-]{1,80} timed out after [0-9]{1,7}ms$/, "t3.unresponsive"],
   [/^Timed out waiting for T3 projection: restartable session in thread [A-Za-z0-9._:-]{1,128}$/, "t3.session_restart_timeout"],
   [/^Timed out waiting for T3 projection: (?:thread [A-Za-z0-9._:-]{1,128}|project [A-Za-z0-9._:-]{1,128}|message [A-Za-z0-9._:-]{1,128} in thread [A-Za-z0-9._:-]{1,128})$/, "t3.projection_timeout"],
   [/^Timed out waiting for message [A-Za-z0-9._:-]{1,128} in thread [A-Za-z0-9._:-]{1,128}$/, "t3.projection_timeout"],
@@ -115,6 +117,8 @@ function codeOf(error) {
   if (!(error instanceof Error)) return "unknown";
   // Same test as doctor's t3_unreachable (KRA-10852): only a refused connection means T3 is not running.
   if (error instanceof TypeError && error.cause?.code === "ECONNREFUSED") return "t3.unreachable";
+  // T3Client's HTTP request deadline (AbortSignal.timeout); Node's fixed text, not a caller abort.
+  if (error.name === "TimeoutError" && error.message === "The operation was aborted due to timeout") return "t3.unresponsive";
   const { message } = error;
   if (typeof message !== "string") return "unknown";
   return BY_TEXT.get(message) ?? BY_SHAPE.find(([shape]) => shape.test(message))?.[1] ?? "unknown";

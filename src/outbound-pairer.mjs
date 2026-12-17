@@ -528,6 +528,8 @@ export class LoopbackRuntimeAdapter {
     this.refreshDirectory = refreshDirectory;
     // Set by the pairer from the owner's pair offer; null admits no Jack-hosted entry.
     this.jackOrigin = null;
+    // Set by the pairer: a local-only heal outcome line, never relayed.
+    this.onLabHeal = null;
     this.continueImpl = continueImpl;
     this.doctorImpl = doctorImpl;
     this.pluginInventory = pluginInventory;
@@ -2138,6 +2140,7 @@ export class LoopbackRuntimeAdapter {
         pluginInventory: this.pluginInventory,
         ...(this.t3Home !== undefined ? { t3Home: this.t3Home } : {}),
         ...(this.refreshDirectory !== undefined ? { refreshDirectory: this.refreshDirectory } : {}),
+        onLabHeal: (heal) => this.onLabHeal?.(heal),
       })).finally(() => { this.modelRefresh = null; });
     }
     return this.modelRefresh;
@@ -2573,6 +2576,7 @@ export class RemoteRpcShim {
 }
 
 export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
+const LAB_HEAL_OUTCOMES = new Set(["healed", "pending", "sign_in_required", "failed", "cooldown"]);
 // The rpc.result envelope around a reply: version, type and a 128-byte id.
 const RESULT_ENVELOPE_MARGIN = 1024;
 
@@ -2678,6 +2682,7 @@ export class OutboundPairer {
     this.maxFrameBytes = maxFrameBytes;
     // The runtime sizes the inventory to this pairer's real frame bound.
     if (Number.isInteger(runtime?.frameBytes)) runtime.frameBytes = Math.min(runtime.frameBytes, maxFrameBytes);
+    try { if (runtime && typeof runtime === "object") runtime.onLabHeal = (heal) => this.emitLabHeal(heal); } catch { /* A sealed test runtime keeps no heal line. */ }
     this.leaseMs = leaseMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.reconnectBaseMs = reconnectBaseMs;
@@ -2689,6 +2694,12 @@ export class OutboundPairer {
 
   emit(event) {
     try { this.onEvent(event); return true; } catch { return false; }
+  }
+
+  // KRA-11829: closed values only, no error text; stderr to Desktop, never Sphere.
+  emitLabHeal({ lab, outcome } = {}) {
+    if (lab !== "antigravity" || !LAB_HEAL_OUTCOMES.has(outcome)) return false;
+    return this.emit({ event: "lab.heal", lab, outcome });
   }
 
   async run({ pairFile, machineId, signal } = {}) {

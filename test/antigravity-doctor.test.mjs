@@ -305,3 +305,232 @@ test("KRA-10869 B3 P3-2 on #114: both model-alias conflicts carry a refusal code
   });
   assert.equal(refusalOf(new Error("Antigravity model alias gemini-4-argon-high conflicts with option thought_level SECRET")).code, "unknown");
 });
+
+// KRA-11829 Slice 1: deterministic sign-in recovery with T3's own refreshModels start.
+const { recoverAntigravitySignIn, readConsoleLockState, needsAntigravityColdStartWarmup } = await import("../src/antigravity.mjs");
+const { T3Client } = await import("../src/t3-client.mjs");
+const { LoopbackRuntimeAdapter, OutboundPairer } = await import("../src/outbound-pairer.mjs");
+
+const STUCK = { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, status: "warning", auth: { status: "unauthenticated" }, models: [] };
+const HEALED = { ...STUCK, status: "ready", auth: { status: "authenticated" }, models: MODELS };
+const stuckConfig = (provider = {}) => ({ environment: { serverVersion: "0.0.45" }, providers: [{ ...STUCK, ...provider }] });
+
+function healClient({ refresh = async ({ set }) => set(stuckConfig(HEALED)) } = {}) {
+  let current = stuckConfig();
+  const set = (next) => { current = next; };
+  const calls = { refresh: [], dispatch: [] };
+  const client = {
+    snapshot: async () => ({ projects: [{ id: "p1" }], threads: [] }),
+    shell: async () => ({ projects: [{ id: "p1" }], threads: [] }),
+    getSettings: async () => ({ providers: { antigravity: { enabled: true } } }),
+    rpc: async (tag) => { assert.equal(tag, "server.getConfig"); return current; },
+    refreshProvider: async (id, options) => {
+      calls.refresh.push({ id, ...options });
+      if (options?.refreshModels) await refresh({ set });
+    },
+    dispatch: async (command) => { calls.dispatch.push(command); },
+  };
+  return { client, calls, set };
+}
+
+function memoryClaim(clock) {
+  const claims = new Map();
+  return (key, intervalMs) => {
+    if (claims.has(key) && clock.now - claims.get(key) < intervalMs) return false;
+    claims.set(key, clock.now);
+    return true;
+  };
+}
+
+const recover = (client, options = {}) => recoverAntigravitySignIn(client, {
+  config: stuckConfig(),
+  settings: { providers: { antigravity: { enabled: true } } },
+  claim: memoryClaim({ now: 0 }),
+  lockState: async () => "unlocked",
+  ...options,
+});
+
+test("KRA-11829: recovery heals the sticky sign-in with refreshModels, re-reads config and sends no turn", async () => {
+  const { client, calls } = healClient();
+  const result = await recover(client);
+  assert.equal(result.outcome, "healed");
+  assert.equal(result.config.providers[0].status, "ready");
+  assert.deepEqual(calls.refresh, [{ id: "antigravity", refreshModels: true, timeoutMs: 95_000 }]); // no abort signal passed
+  assert.deepEqual(calls.dispatch, []);
+});
+
+test("KRA-11829: recovery stays fail-closed: rejected refresh, still signed out, or ready without models", async () => {
+  const cases = [
+    [async () => { throw new Error("SYNTHETIC No browser is available here"); }, "failed"],
+    [async () => {}, "sign_in_required"],
+    [async ({ set }) => set(stuckConfig({ ...HEALED, models: [] })), "failed"],
+    [async ({ set }) => set(stuckConfig({ ...HEALED, auth: { status: "unknown" } })), "failed"],
+  ];
+  for (const [refresh, outcome] of cases) {
+    const { client } = healClient({ refresh });
+    const config = stuckConfig();
+    const result = await recover(client, { config });
+    assert.equal(result.outcome, outcome);
+    assert.equal(result.config, config); // the old not_signed_in snapshot is kept
+  }
+});
+
+test("KRA-11829: recovery runs only for the exact sticky state", async () => {
+  const skips = [
+    [{ config: stuckConfig({ auth: { status: "unknown" } }) }],
+    [{ config: stuckConfig({ models: MODELS }) }],
+    [{ config: stuckConfig({ status: "ready" }) }],
+    [{ config: stuckConfig({ status: "error", message: "boom" }) }],
+    [{ config: stuckConfig({ installed: false }) }],
+    [{ config: stuckConfig({ enabled: false }), settings: { providers: { antigravity: { enabled: false } } } }],
+    [{ config: { environment: { serverVersion: "0.0.45" }, providers: [STUCK, STUCK] } }],
+    [{ config: { environment: { serverVersion: "0.0.42" }, providers: [STUCK] } }],
+    [{ config: { ...stuckConfig(), managedPolicy: { organization: "Acme", limits: { providers: { allowedDrivers: ["codex"] } } } } }],
+    [{ remoteAccess: true }],
+    [{ claim: undefined }],
+  ];
+  for (const [options] of skips) {
+    const { client, calls } = healClient();
+    assert.equal((await recover(client, options)).outcome, "skipped", JSON.stringify(options));
+    assert.deepEqual(calls.refresh, []);
+  }
+  // The cold-start warmup gate is unchanged and does not take the signed-out state.
+  assert.equal(needsAntigravityColdStartWarmup(stuckConfig({ auth: { status: "unknown" } }), { settings: { providers: { antigravity: { enabled: true } } } }), true);
+  assert.equal(needsAntigravityColdStartWarmup(stuckConfig(), { settings: { providers: { antigravity: { enabled: true } } } }), false);
+});
+
+test("KRA-11829: concurrent recoveries share one T3 call", async () => {
+  let release;
+  const { client, calls } = healClient({ refresh: ({ set }) => new Promise((resolve) => { release = () => { set(stuckConfig(HEALED)); resolve(); }; }) });
+  const claim = memoryClaim({ now: 0 });
+  const both = Promise.all([recover(client, { claim }), recover(client, { claim })]);
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const results = await both;
+  assert.deepEqual(results.map((result) => result.outcome), ["healed", "healed"]);
+  assert.equal(calls.refresh.length, 1);
+});
+
+test("KRA-11829: at most 3 attempts per 30 minutes, 1 minute apart, per lock-state bucket", async () => {
+  const clock = { now: 0 };
+  const claim = memoryClaim(clock);
+  const { client, calls } = healClient({ refresh: async () => {} });
+  const attempt = (lockState = "locked") => recover(client, { claim, lockState: async () => lockState });
+  assert.equal((await attempt()).outcome, "sign_in_required");
+  clock.now = 10_000;
+  assert.equal((await attempt()).outcome, "cooldown"); // spacing
+  for (const at of [60_000, 120_000]) {
+    clock.now = at;
+    assert.equal((await attempt()).outcome, "sign_in_required");
+  }
+  clock.now = 180_000;
+  assert.equal((await attempt()).outcome, "cooldown"); // 3 used
+  assert.equal(calls.refresh.length, 3);
+  // Attempts burned on a locked Mac do not use up the ones after unlock.
+  assert.equal((await attempt("unlocked")).outcome, "sign_in_required");
+  assert.equal(calls.refresh.length, 4);
+  // A full window later the locked bucket refills.
+  clock.now = 30 * 60_000 + 1;
+  assert.equal((await attempt()).outcome, "sign_in_required");
+  // An unexpected lock reading falls into the unknown bucket, never a new key.
+  assert.equal((await attempt("evil/../key")).outcome, "sign_in_required");
+});
+
+test("KRA-11829: recovery returns pending after the wait budget and lets the call finish in the background", async () => {
+  let finish;
+  const { client, calls } = healClient({ refresh: () => new Promise((_, reject) => { finish = () => reject(new Error("late failure")); }) });
+  const config = stuckConfig();
+  const started = Date.now();
+  const result = await recover(client, { config, waitBudgetMs: 30 });
+  assert.equal(result.outcome, "pending");
+  assert.equal(result.config, config);
+  assert.ok(Date.now() - started < 1_000);
+  // A joiner while it runs does not start a second call.
+  assert.equal((await recover(client, { config, waitBudgetMs: 10 })).outcome, "pending");
+  assert.equal(calls.refresh.length, 1);
+  finish(); // a late rejection is handled and never crashes the pairer
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // The finished run is cleared, so a later read may claim a fresh attempt.
+  assert.equal((await recover(client, { config, claim: memoryClaim({ now: 0 }), waitBudgetMs: 10 })).outcome, "pending");
+  assert.equal(calls.refresh.length, 2);
+  finish();
+});
+
+test("KRA-11829: the default wait budget is 3 s", async (t) => {
+  const { client } = healClient({ refresh: () => new Promise(() => {}) });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let outcome = null;
+  const settled = recoverAntigravitySignIn(client, {
+    config: stuckConfig(), settings: { providers: { antigravity: { enabled: true } } }, claim: memoryClaim({ now: 0 }), lockState: async () => "unlocked",
+  }).then((result) => { outcome = result.outcome; });
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(2_999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(outcome, null);
+  t.mock.timers.tick(1);
+  await settled;
+  assert.equal(outcome, "pending");
+});
+
+test("KRA-11829: console lock state reads IOConsoleLocked and is unknown on any error or another OS", async () => {
+  const plist = (value) => `<?xml version="1.0"?><plist><dict>\n\t<key>IOConsoleLocked</key>\n\t<${value}/>\n</dict></plist>`;
+  const seen = [];
+  const execFileImpl = (stdout, error = null) => (file, args, options, callback) => { seen.push({ file, args, timeout: options.timeout }); callback(error, stdout); };
+  assert.equal(await readConsoleLockState({ platform: "darwin", execFileImpl: execFileImpl(plist("true")) }), "locked");
+  assert.equal(await readConsoleLockState({ platform: "darwin", execFileImpl: execFileImpl(plist("false")) }), "unlocked");
+  assert.equal(await readConsoleLockState({ platform: "darwin", execFileImpl: execFileImpl("", new Error("ETIMEDOUT")) }), "unknown");
+  assert.equal(await readConsoleLockState({ platform: "darwin", execFileImpl: execFileImpl("<dict></dict>") }), "unknown");
+  assert.equal(await readConsoleLockState({ platform: "darwin", execFileImpl: () => { throw new Error("spawn"); } }), "unknown");
+  assert.equal(await readConsoleLockState({ platform: "linux", execFileImpl: () => assert.fail("no ioreg off macOS") }), "unknown");
+  assert.deepEqual(seen[0], { file: "/usr/sbin/ioreg", args: ["-n", "Root", "-d1", "-a"], timeout: 1_000 });
+});
+
+test("KRA-11829: refreshProvider sends refreshModels only when asked", async () => {
+  const sent = [];
+  const fake = { rpc: async (tag, payload, options) => { sent.push({ tag, payload, options }); } };
+  await T3Client.prototype.refreshProvider.call(fake, "antigravity");
+  await T3Client.prototype.refreshProvider.call(fake, "antigravity", { refreshModels: true, timeoutMs: 95_000 });
+  assert.deepEqual(sent, [
+    { tag: "server.refreshProviders", payload: { instanceId: "antigravity" }, options: { timeoutMs: 30_000, signal: undefined } },
+    { tag: "server.refreshProviders", payload: { instanceId: "antigravity", refreshModels: true }, options: { timeoutMs: 95_000, signal: undefined } },
+  ]);
+});
+
+test("KRA-11829: doctor heals the row, reports the outcome once and skips the cold-start warmup", async () => {
+  const { client, calls } = healClient();
+  const heals = [];
+  const report = await doctor(client, { fetchImpl, antigravityLockState: async () => "unlocked", onLabHeal: (heal) => heals.push(heal) });
+  const row = report.labs.find((lab) => lab.instanceId === "antigravity");
+  assert.equal(row.ready, true);
+  assert.deepEqual(heals, [{ lab: "antigravity", outcome: "healed" }]);
+  assert.deepEqual(calls.dispatch, []);
+  assert.doesNotMatch(JSON.stringify(report), /lab\.heal|"outcome"/);
+});
+
+test("KRA-11829: doctor keeps not_signed_in while recovery is pending, and a ready lab reports nothing", async () => {
+  const { client } = healClient({ refresh: () => new Promise(() => {}) });
+  const heals = [];
+  const report = await doctor(client, { fetchImpl, antigravityLockState: async () => "unlocked", antigravityRecoveryWaitMs: 20, onLabHeal: (heal) => heals.push(heal) });
+  const row = report.labs.find((lab) => lab.instanceId === "antigravity");
+  assert.equal(row.ready, false);
+  assert.equal(row.code, "not_signed_in");
+  assert.deepEqual(heals, [{ lab: "antigravity", outcome: "pending" }]);
+  const ready = healClient();
+  ready.set(stuckConfig(HEALED));
+  const none = [];
+  await doctor(ready.client, { fetchImpl, onLabHeal: (heal) => none.push(heal) });
+  assert.deepEqual(none, []);
+});
+
+test("KRA-11829: the pairer emits one closed lab.heal line, never error text", async () => {
+  const events = [];
+  const runtime = new LoopbackRuntimeAdapter({ client: {}, doctorImpl: async (_client, options) => {
+    options.onLabHeal({ lab: "antigravity", outcome: "failed" });
+    options.onLabHeal({ lab: "antigravity", outcome: "SYNTHETIC secret text" });
+    options.onLabHeal({ lab: "codex", outcome: "healed" });
+    return { labs: [] };
+  } });
+  new OutboundPairer({ runtime, WebSocketImpl: function () {}, onEvent: (event) => events.push(event) });
+  await runtime.refreshModels();
+  assert.deepEqual(events, [{ event: "lab.heal", lab: "antigravity", outcome: "failed" }]);
+});
