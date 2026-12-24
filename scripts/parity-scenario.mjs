@@ -181,7 +181,7 @@ export async function runParityScenario({ log = (line) => process.stdout.write(`
     client: t3,
     allowedWorkspaces: [workspace, builderWorkspace],
     // The real originate, pinned to a temporary ledger instead of ~/.t3 state.
-    originateImpl: (client, params) => originate(client, { ...params, stateFile }),
+    originateImpl: (client, params, options) => originate(client, { ...params, stateFile }, options),
     threadEventsDirectory: directory,
     interruptOptions: { startWaitMs: 2_000, terminalWaitMs: 2_000, totalBudgetMs: 5_000, intervalMs: 10 },
   });

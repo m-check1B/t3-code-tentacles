@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ANTIGRAVITY_WARMUP_PROMPT } from "../src/antigravity.mjs";
+import { ANTIGRAVITY_WARMUP_PROMPT, antigravityRealTurnIds, antigravityWarmupKey } from "../src/antigravity.mjs";
 import { createAntigravityMcpProxy } from "../src/antigravity-mcp-proxy.mjs";
-import { continueThread } from "../src/bridge.mjs";
+import { continueThread, originate } from "../src/bridge.mjs";
 import { ensureLocalTalkWorkspace } from "../src/local-talk-workspace.mjs";
 import { antigravityWarmupSelection, resolveModelSelection } from "../src/model-selection.mjs";
 import { LoopbackRuntimeAdapter } from "../src/outbound-pairer.mjs";
@@ -27,7 +27,6 @@ const baseModel = (...levels) => ({
   slug: ALIAS_BASE,
   capabilities: { optionDescriptors: [{ id: "thought_level", options: levels.map((id) => ({ id })) }] },
 });
-const FULL_PATH = `/api/orchestration/threads/${THREAD_ID}`;
 const DISCOVERY_REFUSAL = "Antigravity Jack tools were not discovered during warm-up; try again";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -39,7 +38,9 @@ const selectionFields = (params) => Object.fromEntries(
 );
 
 /**
- * A real T3Client, bridge continueThread and MCP proxy over a synthetic native-V2 T3.
+ * A real T3Client, bridge originate/continueThread and MCP proxy over a synthetic native-V2 T3
+ * that, like the real one, keeps the selection of every dispatched message on the thread.
+ * `state.thread` is the one live thread: an existing Bot Talk, or whatever originate creates.
  * `onWarmup({ index, complete, listTools })` scripts each READY turn: when its run
  * completes and when the lab finishes remote tools/list.
  */
@@ -48,6 +49,7 @@ async function makeRig(t, {
   boundedClient = true,
   shellFails = () => false,
   models = [{ slug: MODEL }, { slug: LEGACY_ALIAS }],
+  newWorkspace = false,
   ...adapterOptions
 } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kra12101-")));
@@ -64,17 +66,21 @@ async function makeRig(t, {
   const dispatches = [];
   const params = [];
   const pending = [];
-  const state = { providerStatus: "closed", warmups: 0 };
+  const highSelection = { instanceId: "antigravity", model: MODEL, options: [{ id: "thought_level", value: "high" }] };
+  const state = {
+    providerStatus: "closed", warmups: 0, configFails: false, rejectRpc: () => null,
+    project: newWorkspace ? null : { id: PROJECT_ID, workspaceRoot: workspace },
+    thread: newWorkspace ? null : { id: THREAD_ID, projectId: PROJECT_ID, modelSelection: highSelection },
+  };
   const runs = [{ id: "run-prev", ordinal: 1, status: "completed", providerInstanceId: "antigravity", userMessageId: "m-prev-user" }];
   const messages = [
     { id: "m-prev-user", role: "user", runId: "run-prev", text: "Earlier question" },
     { id: "m-prev-asst", role: "assistant", runId: "run-prev", text: "Earlier answer", streaming: false },
   ];
-  const retainedSelection = { instanceId: "antigravity", model: MODEL, options: [{ id: "thought_level", value: "high" }] };
+  if (newWorkspace) { runs.length = 0; messages.length = 0; }
   const activeRun = () => runs.find((run) => run.status === "running") ?? null;
   const thread = () => ({
-    id: THREAD_ID, projectId: PROJECT_ID, title: "Bot Talk", worktreePath: workspace,
-    runtimeMode: "full-access", interactionMode: "default", modelSelection: retainedSelection,
+    title: "Bot Talk", worktreePath: workspace, runtimeMode: "full-access", interactionMode: "default", ...state.thread,
   });
   const detail = () => json({
     snapshotSequence: 100,
@@ -96,19 +102,20 @@ async function makeRig(t, {
         return json({
           schemaVersion: 2,
           snapshotSequence: 1,
-          projects: [{ id: PROJECT_ID, workspaceRoot: workspace }],
-          threads: [{
+          projects: state.project ? [state.project] : [],
+          threads: !state.thread ? [] : [{
             ...thread(), providerInstanceId: "antigravity",
             status: activeRun() ? "running" : "completed", activeRunId: activeRun()?.id ?? null,
             updatedAt: "2026-12-24T08:00:00.000Z",
           }],
         });
       }
-      if (pathname === `${FULL_PATH}/bounded`) {
+      const fullPath = `/api/orchestration/threads/${state.thread?.id}`;
+      if (pathname === `${fullPath}/bounded`) {
         reads.bounded.push(Number(searchParams.get("maxUserTurns")));
         return detail();
       }
-      if (pathname === FULL_PATH) {
+      if (pathname === fullPath) {
         reads.full += 1;
         return detail();
       }
@@ -147,18 +154,29 @@ async function makeRig(t, {
   client.rpc = async (method, payload, { beforeSend } = {}) => {
     if (beforeSend) await beforeSend();
     if (method === "server.getConfig") {
+      if (state.configFails) throw new Error("synthetic getConfig failure");
       return {
         environment: { orchestrationProtocolVersion: 2, capabilities: { freshContext: true } },
         providers: [{ instanceId: "antigravity", enabled: true, installed: true, models }],
       };
     }
     dispatches.push({ ...payload, toolsListed: proxy.hasObservedToolsList(workspace, { serverName: "jack", minGeneration: proxy.generationFor(workspace) }) });
+    const rejection = state.rejectRpc(payload);
+    if (rejection) return rejection;
+    if (payload.type === "project.create") state.project = { id: payload.projectId, workspaceRoot: payload.workspaceRoot };
+    if (payload.type === "thread.create") {
+      state.thread = { id: payload.threadId, projectId: payload.projectId, modelSelection: payload.modelSelection };
+      runs.length = 0;
+      messages.length = 0;
+    }
+    if (payload.type === "thread.model-selection.set") state.thread.modelSelection = payload.modelSelection;
     if (payload.type === "thread.stop") state.providerStatus = "closed";
     if (payload.type === "message.dispatch") {
       state.providerStatus = "ready";
+      if (payload.modelSelection) state.thread.modelSelection = payload.modelSelection;
       const run = {
         id: `run-${runs.length + 1}`, ordinal: runs.length + 1, userMessageId: payload.messageId,
-        status: "running", providerInstanceId: "antigravity", modelSelection: payload.modelSelection,
+        status: "running", providerInstanceId: "antigravity", modelSelection: state.thread.modelSelection,
         ...(payload.freshContext === true ? { freshContext: true } : {}),
       };
       runs.push(run);
@@ -174,10 +192,11 @@ async function makeRig(t, {
     return { sequence: dispatches.length };
   };
 
-  const capture = (op, impl) => async (c, input, hooks) => {
+  const capture = (op, impl) => async (c, input, options) => {
     params.push({ op, ...input });
-    return impl(c, input, hooks);
+    return impl(c, input, options);
   };
+  const stateFile = path.join(home, "bridge-state.json");
   const adapter = new LoopbackRuntimeAdapter({
     client,
     workspaceHome: home,
@@ -188,14 +207,7 @@ async function makeRig(t, {
     antigravityToolsSettleMs: 0,
     prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
     continueImpl: capture("continue", continueThread),
-    // Same thread, same dispatch path: originate's own project/thread creation is not under test.
-    originateImpl: capture("originate", async (c, input) => ({
-      ...(await continueThread(c, {
-        threadId: THREAD_ID, message: input.message, instanceId: input.instanceId, model: input.model,
-        options: input.options, budget: input.budget, runtimeMode: input.runtimeMode,
-      })),
-      projectCreated: false,
-    })),
+    originateImpl: capture("originate", (c, input, options) => originate(c, { ...input, stateFile }, options)),
     ...adapterOptions,
   });
   adapter.jackOrigin = ORIGIN;
@@ -215,7 +227,7 @@ async function makeRig(t, {
     runtimeMode: "full-access", ...connectors(), ...extra,
   });
   const starts = () => dispatches.filter((entry) => entry.type === "message.dispatch");
-  return { adapter, client, proxy, workspace, home, reads, dispatches, params, runs, messages, state, starts, turn, originateInput };
+  return { adapter, client, proxy, workspace, home, reads, dispatches, params, runs, messages, state, starts, turn, originateInput, stateFile, mcp };
 }
 
 const CALLER = Object.freeze({
@@ -234,6 +246,7 @@ function assertEffort(rig, { warmups }) {
     assert.equal(optionValue(warmup.modelSelection, "thought_level"), "low", "warm-up must run at low effort");
     assert.equal(optionValue(warmup.modelSelection, "mode"), "agent", "warm-up must keep unrelated options");
   }
+  assert.equal(rig.dispatches.some((entry) => entry.type === "thread.model-selection.set"), false, "the real turn itself replaces the warm-up's selection");
   const real = starts.at(-1);
   assert.equal(optionValue(real.modelSelection, "thought_level"), "high", "real turn must restore the caller's effort");
   assert.equal(optionValue(real.modelSelection, "mode"), "agent");
@@ -285,7 +298,7 @@ test("KRA-12101: originate primary and recovery warm-ups run at low effort, real
     await rig.adapter.originate(rig.originateInput(CALLER));
     assertEffort(rig, { warmups });
     assert.equal(rig.params[0].op, "originate");
-    assert.deepEqual(selectionFields(rig.params[0]), { model: MODEL, options: [CALLER.options[1]], budget: "low" });
+    assert.deepEqual(selectionFields(rig.params[0]), CALLER, "originate params keep the caller's selection");
   }
 });
 
@@ -565,5 +578,137 @@ test("KRA-12101: a warm-up that failed or was cancelled by the deadline reports 
     rig.adapter.interrupter.interruptLockFree = async () => assert.fail("must not interrupt a finished warm-up");
     assert.deepEqual(await waitWarmup(rig), { warmed: false, discoveryObserved: null, freshProof: null }, status);
     assert.equal(rig.adapter.unresolvedWarmups.size, 0);
+  }
+});
+
+const lowOf = (selection) => optionValue(selection, "thought_level");
+const ofType = (rig, type) => rig.dispatches.filter((entry) => entry.type === type);
+const plainTurn = (rig, extra = {}) => ({
+  threadId: rig.state.thread.id, message: "Follow-up without a selection", messageId: "m-follow", turnCommandId: "c-follow", runtimeMode: "full-access", ...extra,
+});
+
+test("KRA-12101: originate on a new workspace stores the caller's effort on the project and thread; only the warm-up turn is low", async (t) => {
+  for (const [name, caller, models, model] of [
+    ["base model", CALLER, undefined, MODEL],
+    ["mapped legacy alias", ALIAS_CALLER, [baseModel("low", "medium", "high")], ALIAS_BASE],
+  ]) {
+    for (const idempotencyKey of [undefined, "kra12101-new-workspace"]) {
+      const rig = await makeRig(t, { newWorkspace: true, ...(models ? { models } : {}) });
+      await rig.adapter.originate(rig.originateInput({ ...caller, ...(idempotencyKey ? { idempotencyKey } : {}) }));
+      const [project] = ofType(rig, "project.create");
+      const [thread] = ofType(rig, "thread.create");
+      assert.equal(lowOf(project.defaultModelSelection), "high", `${name}: project default`);
+      assert.equal(project.defaultModelSelection.model, model);
+      assert.equal(lowOf(thread.modelSelection), "high", `${name}: thread`);
+      assert.deepEqual(rig.starts().map((entry) => [entry.text, entry.modelSelection.model, lowOf(entry.modelSelection), optionValue(entry.modelSelection, "mode")]), [
+        [ANTIGRAVITY_WARMUP_PROMPT, model, "low", "agent"],
+        ["Real question", model, "high", "agent"],
+      ], name);
+      assert.equal(lowOf(rig.state.thread.modelSelection), "high");
+    }
+  }
+});
+
+// Every way a warm-up can end without its real turn.
+const DEAD_ENDS = {
+  failed: { error: /warm-up failed; try again/, onWarmup: ({ run }) => { run.status = "failed"; } },
+  "discovery missing": { error: /were not discovered/, onWarmup: ({ complete }) => complete() },
+  "timed out": { error: /timed out/, onWarmup: () => {} },
+  stopped: { error: /cancelled/, onWarmup: ({ rig, later }) => { later(40, () => rig().adapter.interrupt({ requestId: "stop-1", threadId: rig().state.thread.id, messageId: rig().real.messageId, turnCommandId: rig().real.turnCommandId, reason: "user_stop" })); } },
+};
+
+test("KRA-12101: a warm-up that never reaches its real turn gives the thread its selection back, on originate and continue", async (t) => {
+  for (const op of ["originate", "continue"]) {
+    for (const [name, { error, onWarmup }] of Object.entries(DEAD_ENDS)) {
+      let rig;
+      rig = await makeRig(t, {
+        newWorkspace: op === "originate",
+        antigravityWarmupTimeoutMs: 200,
+        antigravityDiscoveryWaitMs: 60,
+        onWarmup: (warmup) => onWarmup({ ...warmup, run: rig.runs.at(-1), rig: () => rig }),
+      });
+      // T3 cancels the active run on interrupt.
+      rig.state.rejectRpc = (payload) => { if (payload.type === "run.interrupt") for (const run of rig.runs) if (run.status === "running") run.status = "cancelled"; return null; };
+      const before = op === "continue" ? structuredClone(rig.state.thread.modelSelection) : null;
+      const idempotencyKey = `kra12101-dead-end-${name.replace(" ", "-")}`;
+      rig.real = op === "originate" ? antigravityRealTurnIds(idempotencyKey) : { messageId: "m-real", turnCommandId: "c-real" };
+      await assert.rejects(op === "originate"
+        ? rig.adapter.originate(rig.originateInput({ ...CALLER, idempotencyKey }))
+        : rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER })), error, `${op}: ${name}`);
+
+      assert.ok(rig.starts().length >= 1 && rig.starts().every((entry) => entry.text === ANTIGRAVITY_WARMUP_PROMPT && lowOf(entry.modelSelection) === "low"), `${op}: ${name}`);
+      assert.equal(ofType(rig, "thread.model-selection.set").length, 1, `${op}: ${name}: one restore`);
+      assert.equal(rig.dispatches.at(-1).type, "thread.model-selection.set");
+      if (op === "continue") assert.deepEqual(rig.state.thread.modelSelection, before, name);
+      else assert.deepEqual(rig.state.thread.modelSelection, ofType(rig, "thread.create")[0].modelSelection, name);
+
+      await rig.adapter.continue(plainTurn(rig));
+      assert.equal(rig.starts().at(-1).modelSelection, undefined);
+      assert.equal(lowOf(rig.runs.at(-1).modelSelection), "high", `${op}: ${name}: an omitted-selection continue runs at high`);
+    }
+  }
+});
+
+test("KRA-12101: a real turn T3 refuses leaves continue's pre-warm-up selection, not the caller's", async (t) => {
+  const rig = await makeRig(t);
+  const before = { instanceId: "antigravity", model: MODEL, options: [{ id: "thought_level", value: "medium" }] };
+  rig.state.thread.modelSelection = structuredClone(before);
+  rig.state.rejectRpc = (payload) => (payload.text === "Real question" ? Promise.reject(new Error("synthetic refusal")) : null);
+  await assert.rejects(rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER })), /synthetic refusal/);
+  assert.deepEqual(rig.state.thread.modelSelection, before);
+});
+
+test("KRA-12101: a failing or hung restore never masks the warm-up error or holds it up", async (t) => {
+  for (const outcome of [() => Promise.reject(new Error("restore refused")), () => new Promise(() => {})]) {
+    const rig = await makeRig(t, { onWarmup: ({ complete }) => complete(), antigravityDiscoveryWaitMs: 60 });
+    rig.state.rejectRpc = (payload) => (payload.type === "thread.model-selection.set" ? outcome() : null);
+    const { error, ms } = await timed(rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER })));
+    assert.equal(error?.message, DISCOVERY_REFUSAL);
+    assert.equal(ofType(rig, "thread.model-selection.set").length, 1);
+    assert.ok(ms < 1_600, `${ms} ms`);
+  }
+});
+
+test("KRA-12101: a warm-up on the caller's own selection needs no restore", async (t) => {
+  const rig = await makeRig(t, { onWarmup: ({ complete }) => complete(), antigravityDiscoveryWaitMs: 60 });
+  await assert.rejects(rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...ALIAS_CALLER })), { message: DISCOVERY_REFUSAL });
+  assert.equal(ofType(rig, "thread.model-selection.set").length, 0);
+});
+
+test("KRA-12101: a same-key originate retry of a legacy alias survives getConfig failing on either attempt", async (t) => {
+  const idempotencyKey = "kra12101-alias-retry";
+  for (const failsFirst of [true, false]) {
+    const rig = await makeRig(t, {
+      newWorkspace: true,
+      models: [baseModel("low", "medium", "high")],
+      antigravityWarmupTimeoutMs: 200,
+      antigravityDiscoveryWaitMs: 1_000,
+      onWarmup: () => {}, // attempt 1 times out before READY
+    });
+    await rig.client.talkCapabilities(); // T3's protocol is known; only the model-list reads fail
+    rig.adapter.interrupter.interruptLockFree = async () => null;
+    const input = () => rig.originateInput({ ...ALIAS_CALLER, idempotencyKey });
+    const intent = () => JSON.parse(fs.readFileSync(rig.stateFile, "utf8")).originations[antigravityWarmupKey(idempotencyKey)];
+
+    rig.state.configFails = failsFirst;
+    await assert.rejects(rig.adapter.originate(input()), /timed out/);
+    const first = intent();
+    // The digest is the caller's own selection, exactly what jack.49 recorded.
+    const callerSelection = resolveModelSelection({ instanceId: "antigravity", ...ALIAS_CALLER });
+    assert.equal(first.modelSelectionDigest, createHash("sha256").update(JSON.stringify(callerSelection)).digest("hex"));
+
+    // The warm-up turn finishes meanwhile; the retry reuses it and lists tools for its new generation.
+    rig.runs.at(-1).status = "completed";
+    rig.messages.push({ id: "a-warm", role: "assistant", runId: rig.runs.at(-1).id, text: "READY", streaming: false });
+    rig.state.configFails = !failsFirst;
+    const generation = rig.proxy.generationFor(rig.workspace);
+    const retry = rig.adapter.originate(input());
+    while (rig.proxy.generationFor(rig.workspace) === generation) await sleep(2);
+    await rig.mcp();
+    const result = await retry;
+    assert.equal(result.threadId, first.threadId);
+    assert.deepEqual(intent(), first, "same ledger entry and digest");
+    assert.deepEqual(rig.starts().map((entry) => entry.text), [ANTIGRAVITY_WARMUP_PROMPT, "Real question"]);
+    assert.equal(ofType(rig, "thread.create").length, 1);
   }
 });

@@ -65,6 +65,7 @@ const DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS = 4_000;
 const DEFAULT_ANTIGRAVITY_TOOLS_SETTLE_MS = 50;
 // With the default 24 s warm-up timeout this ends a warm-up wait at 28.5 s, below Sphere's 30 s relay timeout.
 const MAX_WARMUP_LATE_GRACE_MS = 4_500;
+const WARMUP_SELECTION_RESTORE_MS = 750;
 // KRA-12101: a warm-up is always among the newest user turns, so its reads never need full history.
 const WARMUP_MAX_USER_TURNS = 4;
 const REPLAY_CHECK_MAX_USER_TURNS = 10;
@@ -80,6 +81,14 @@ function digestMessage(text) {
 function dispatchedContinueKey(threadId, messageId) {
   if (typeof threadId !== "string" || !threadId || typeof messageId !== "string" || !messageId) return null;
   return `${threadId}\0${messageId}`;
+}
+
+function givenSelection({ model, options, budget }) {
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(options !== undefined ? { options } : {}),
+    ...(budget !== undefined ? { budget } : {}),
+  };
 }
 
 function threadHasActiveTurn(thread) {
@@ -1377,44 +1386,79 @@ export class LoopbackRuntimeAdapter {
     return false;
   }
 
-  // KRA-12101: model, options and budget of a warm-up turn. It only has to answer READY, so it
-  // runs at low effort; the real turn restores the caller's exact selection. An omitted model
-  // gets no override, because T3 would retain "low" on the thread.
-  async warmupSelectionFor({ instanceId, model, options, budget }) {
-    const given = {
-      ...(model !== undefined ? { model } : {}),
-      ...(options !== undefined ? { options } : {}),
-      ...(budget !== undefined ? { budget } : {}),
-    };
+  // KRA-12101: low-effort model, options and budget for a warm-up turn, which only has to answer
+  // READY. Null when the warm-up must run on the caller's own selection: an omitted model, or a
+  // lab/model without the knob.
+  async lowEffortWarmupSelection({ instanceId, model, options, budget }) {
     const low = antigravityWarmupSelection({ instanceId, model, options, budget });
     if (low) return { model, ...low };
-    if (instanceId !== "antigravity" || typeof model !== "string" || !antigravityModelAlias(model.trim())) return given;
+    if (instanceId !== "antigravity" || typeof model !== "string" || !antigravityModelAlias(model.trim())) return null;
     // An effort-suffixed alias stays as given while T3 still lists it (its level is its id).
     // Once T3 lists only the base id, the real turn is sent as base id + thought_level, so the
     // warm-up uses that same base id at low.
     const alias = resolveModelSelection({ instanceId, model, options, budget });
     const mapped = await liveModelSelection(this.client, alias, { alsoOffers: ["low"] });
-    return mapped.model === alias.model ? given : { model: mapped.model, ...antigravityWarmupSelection(mapped) };
+    return mapped.model === alias.model ? null : { model: mapped.model, ...antigravityWarmupSelection(mapped) };
+  }
+
+  // KRA-12101: T3 V2 keeps the selection of every dispatched message on the thread. When a
+  // low-effort warm-up is not followed by its real turn, put the thread's own selection back so a
+  // later omitted-selection continue does not run at low. Best effort and tightly bounded: it
+  // never masks the warm-up error.
+  async restoreSelectionAfterWarmup({ threadId, previous = null, caller }) {
+    if (typeof this.client?.dispatch !== "function") return;
+    const known = isRecord(previous)
+      && typeof previous.instanceId === "string" && previous.instanceId !== ""
+      && typeof previous.model === "string" && previous.model !== "";
+    const restore = async () => this.client.dispatch({
+      type: "thread.meta.update",
+      commandId: `antigravity-warmup-restore:${randomUUID()}`,
+      threadId,
+      modelSelection: known
+        ? { instanceId: previous.instanceId, model: previous.model, ...(Array.isArray(previous.options) ? { options: previous.options } : {}) }
+        : await liveModelSelection(this.client, resolveModelSelection(caller)),
+    });
+    let timer;
+    try {
+      await Promise.race([restore(), new Promise((resolve) => { timer = setTimeout(resolve, WARMUP_SELECTION_RESTORE_MS); })]);
+    } catch { /* the warm-up error is the one to report */ } finally {
+      clearTimeout(timer);
+    }
   }
 
   async originateWarmAntigravity(admitted, { servers } = {}) {
+    // Set while the thread carries the warm-up's low selection and no real turn has replaced it.
+    const lowered = { threadId: null };
+    try {
+      return await this.warmThenOriginate(admitted, { servers, lowered });
+    } catch (error) {
+      if (lowered.threadId) {
+        const { instanceId, model, options, budget } = admitted;
+        await this.restoreSelectionAfterWarmup({ threadId: lowered.threadId, caller: { instanceId, model, options, budget } });
+      }
+      throw error;
+    }
+  }
+
+  async warmThenOriginate(admitted, { servers, lowered }) {
     const needsFresh = admitted.freshProviderContext === true;
     const requiredServerName = this.requiredDiscoveryServer(servers);
     let activeGeneration = this.antigravityProxy?.generationFor?.(admitted.workspace) ?? null;
     const warmupKey = typeof admitted.idempotencyKey === "string" ? antigravityWarmupKey(admitted.idempotencyKey) : undefined;
     const deterministicIds = typeof admitted.idempotencyKey === "string" ? antigravityRealTurnIds(admitted.idempotencyKey) : {};
-    const { model: _model, options: _options, budget: _budget, ...warmupBase } = admitted;
-    const warmupSelection = await this.warmupSelectionFor(admitted);
+    // The params keep the caller's selection: they set the project default, the thread's own
+    // selection and the idempotency digest. Only the warm-up turn itself runs at low effort.
+    const low = await this.lowEffortWarmupSelection(admitted);
     const warmup = await this.originateImpl(this.client, {
-      ...warmupBase,
-      ...warmupSelection,
+      ...admitted,
       message: ANTIGRAVITY_WARMUP_PROMPT,
       ...(warmupKey !== undefined ? { idempotencyKey: warmupKey } : {}),
-    });
+    }, low ? { turnModelSelection: resolveModelSelection({ instanceId: admitted.instanceId, ...low }) } : {});
     if (!isRecord(warmup) || typeof warmup.threadId !== "string" || !warmup.threadId) {
       if (needsFresh) throw new Error("Antigravity warm-up did not establish fresh provider context");
       return warmup;
     }
+    if (low) lowered.threadId = warmup.threadId;
     this.rememberScopedThreadWorkspace(warmup.threadId, admitted.workspace);
     const controller = new AbortController();
     const warmupEntry = {
@@ -1463,7 +1507,7 @@ export class LoopbackRuntimeAdapter {
           threadId: warmup.threadId,
           message: ANTIGRAVITY_WARMUP_PROMPT,
           instanceId: admitted.instanceId,
-          ...warmupSelection,
+          ...(low ?? givenSelection(admitted)),
           runtimeMode: admitted.runtimeMode,
           ...(needsFresh ? { freshProviderContext: true } : {}),
           ...recoveryIds,
@@ -1525,6 +1569,7 @@ export class LoopbackRuntimeAdapter {
       prepareTalkWorkspace: async () => false,
       prefetchedWorkspace: admitted.workspace,
     });
+    lowered.threadId = null;
     if (isRecord(realResult) && activeGeneration !== null) {
       this.recordTurnGeneration(
         warmup.threadId,
@@ -1732,7 +1777,10 @@ export class LoopbackRuntimeAdapter {
       let warmupFreshProof = null;
       let activeWorkspaceForGen = scoped.workspace;
       let activeProxyGeneration = null;
-      const res = await this.continueImpl(this.client, continueInput, {
+      // Set once a low-effort warm-up is sent; used only when continueImpl rejects, i.e. the real
+      // turn did not replace the warm-up's selection on the thread.
+      let lowered = null;
+      const hooks = {
         prepareTalkWorkspace: async (workspace, { restartIdleSession } = {}) => {
           activeWorkspaceForGen = workspace;
           let restartVerdict = { restarted: false, reason: "not_needed" };
@@ -1831,9 +1879,12 @@ export class LoopbackRuntimeAdapter {
             let warmed = false;
             let discoveryObserved = false;
             try {
-              const warmupSelection = await this.warmupSelectionFor({
-                instanceId: effectiveInstanceId, model: input.model, options: input.options, budget: input.budget,
-              });
+              const caller = { instanceId: effectiveInstanceId, model: input.model, options: input.options, budget: input.budget };
+              const low = await this.lowEffortWarmupSelection(caller);
+              const warmupSelection = low ?? givenSelection(input);
+              const markLowered = () => {
+                if (low) lowered ??= { threadId: input.threadId, previous: scoped.thread?.modelSelection ?? null, caller };
+              };
               // P1-25: Reconcile an existing synthetic warm-up for this exact operation before creating another.
               const existingWarmupMsg = hasRealIdentity && Array.isArray(scoped.thread?.messages)
                 ? scoped.thread.messages.find((entry) => entry?.id === attempt0Ids.messageId)
@@ -1855,6 +1906,7 @@ export class LoopbackRuntimeAdapter {
                   ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),
                   ...attempt0Ids,
                 };
+                markLowered();
                 warmupTurn = await this.continueImpl(this.client, warmupParams, {
                   prepareTalkWorkspace: async () => false,
                   prefetchedThread: scoped.thread,
@@ -1898,6 +1950,7 @@ export class LoopbackRuntimeAdapter {
                     turnCommandId: attempt1Ids.turnCommandId,
                   };
                 } else {
+                  markLowered();
                   recoveryTurn = await this.continueImpl(this.client, {
                     threadId: input.threadId,
                     message: ANTIGRAVITY_WARMUP_PROMPT,
@@ -1957,7 +2010,14 @@ export class LoopbackRuntimeAdapter {
         },
         prefetchedThread: scoped.thread,
         prefetchedWorkspace: scoped.workspace,
-      });
+      };
+      let res;
+      try {
+        res = await this.continueImpl(this.client, continueInput, hooks);
+      } catch (error) {
+        if (lowered) await this.restoreSelectionAfterWarmup(lowered);
+        throw error;
+      }
       if (!isReplay && isRecord(res) && activeProxyGeneration !== null && effectiveInstanceId === "antigravity") {
         this.recordTurnGeneration(
           input.threadId,
