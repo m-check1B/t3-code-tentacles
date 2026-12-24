@@ -763,8 +763,11 @@ export async function ensureProject(client, { workspace, title, instanceId = DEF
   return { project: projected, created: true, shell: snapshot };
 }
 
-export async function startThread(client, { projectId, title, message, instanceId, model = DEFAULT_MODEL, options, budget, runtimeMode, freshProviderContext, fixedTitle, threadId = randomUUID(), threadCommandId = randomUUID(), turnCommandId = randomUUID(), messageId = randomUUID() }) {
+// KRA-12101: `turnModelSelection` applies to this one turn only (a low-effort warm-up). The
+// thread, and in originate the project default and the idempotency digest, keep the caller's.
+export async function startThread(client, { projectId, title, message, instanceId, model = DEFAULT_MODEL, options, budget, runtimeMode, freshProviderContext, fixedTitle, threadId = randomUUID(), threadCommandId = randomUUID(), turnCommandId = randomUUID(), messageId = randomUUID() }, { turnModelSelection } = {}) {
   const modelSelection = await liveModelSelection(client, resolveModelSelection({ instanceId: instanceId === undefined ? DEFAULT_INSTANCE_ID : instanceId, model, options, budget }));
+  const turnSelection = turnModelSelection === undefined ? modelSelection : await liveModelSelection(client, resolveModelSelection(turnModelSelection));
   runtimeMode = requireExplicitRuntimeMode(runtimeMode);
   requireFreshFlags({ freshProviderContext, fixedTitle });
   await requireFreshProviderContext(client, { freshProviderContext, fixedTitle, instanceId });
@@ -776,7 +779,7 @@ export async function startThread(client, { projectId, title, message, instanceI
   const existingMessage = (detail.thread.messages || []).find((entry) => entry.id === messageId);
   if (existingMessage && existingMessage.text !== undefined && existingMessage.text !== message) throw new Error("messageId was already used with different input");
   if (!existingMessage) {
-    await client.dispatch({ type: "thread.turn.start", commandId: turnCommandId, threadId, message: userMessage(message, messageId), modelSelection, ...(fixedTitle === true ? {} : { titleSeed: title }), ...(freshProviderContext === true ? { freshProviderContext: true } : {}), runtimeMode, interactionMode: "default", createdAt: now() });
+    await client.dispatch({ type: "thread.turn.start", commandId: turnCommandId, threadId, message: userMessage(message, messageId), modelSelection: turnSelection, ...(fixedTitle === true ? {} : { titleSeed: title }), ...(freshProviderContext === true ? { freshProviderContext: true } : {}), runtimeMode, interactionMode: "default", createdAt: now() });
     await waitForMessage(client, threadId, messageId);
   }
   return { threadId, projectId, messageId, turnCommandId };
@@ -1013,7 +1016,7 @@ function pruneOriginationLedger(state, stateFile) {
   }
 }
 
-export async function originate(client, { workspace, title, message, instanceId, model = DEFAULT_MODEL, options, budget, runtimeMode, freshProviderContext, fixedTitle, idempotencyKey, stateFile = DEFAULT_BRIDGE_STATE_FILE, lockWaitMs = ORIGINATION_LOCK_WAIT_MS } = {}) {
+export async function originate(client, { workspace, title, message, instanceId, model = DEFAULT_MODEL, options, budget, runtimeMode, freshProviderContext, fixedTitle, idempotencyKey, stateFile = DEFAULT_BRIDGE_STATE_FILE, lockWaitMs = ORIGINATION_LOCK_WAIT_MS } = {}, { turnModelSelection } = {}) {
   const modelSelection = resolveModelSelection({ instanceId: instanceId === undefined ? DEFAULT_INSTANCE_ID : instanceId, model, options, budget });
   runtimeMode = requireExplicitRuntimeMode(runtimeMode);
   // KRA-8715: a driver or runtime mode the managed policy forbids is refused with no fallback.
@@ -1022,7 +1025,7 @@ export async function originate(client, { workspace, title, message, instanceId,
   await requireFreshProviderContext(client, { freshProviderContext, fixedTitle, instanceId });
   if (!idempotencyKey) {
     const { project, created } = await ensureProject(client, { workspace, title: resolveProjectTitle(workspace, title), instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options });
-    return { ...(await startThread(client, { projectId: project.id, title, message, instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, runtimeMode, freshProviderContext, fixedTitle })), projectCreated: created };
+    return { ...(await startThread(client, { projectId: project.id, title, message, instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, runtimeMode, freshProviderContext, fixedTitle }, { turnModelSelection })), projectCreated: created };
   }
   requireIdempotencyKey(idempotencyKey);
   // The ledger lock is held across the T3 round trips, so two Bots originating
@@ -1043,7 +1046,7 @@ export async function originate(client, { workspace, title, message, instanceId,
       writeBridgeState(state, stateFile);
     }
     const { project, created } = await ensureProject(client, { workspace, title: resolveProjectTitle(workspace, title), instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, projectId: intent.projectId, projectCommandId: intent.projectCommandId });
-    const result = await startThread(client, { projectId: project.id, title, message, instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, runtimeMode, freshProviderContext, fixedTitle, threadId: intent.threadId, threadCommandId: intent.threadCommandId, turnCommandId: intent.turnCommandId, messageId: intent.messageId });
+    const result = await startThread(client, { projectId: project.id, title, message, instanceId: modelSelection.instanceId, model: modelSelection.model, options: modelSelection.options, runtimeMode, freshProviderContext, fixedTitle, threadId: intent.threadId, threadCommandId: intent.threadCommandId, turnCommandId: intent.turnCommandId, messageId: intent.messageId }, { turnModelSelection });
     return { ...result, projectCreated: created, idempotencyKey };
   } finally {
     release();
@@ -1359,8 +1362,9 @@ const DOCTOR_STATUS_VALUES = new Set(["absent", "configured", "disabled", "error
 // KRA-10869: an old effort-suffixed Antigravity id maps to its base id plus thought_level,
 // only on evidence: T3's live model list for that lab is non-empty, no longer has the
 // old id, does have the base id, and (when T3 describes that model's thought_level)
-// offers that level. Anything less keeps the id as given.
-export async function liveModelSelection(client, selection) {
+// offers that level. Anything less keeps the id as given. `alsoOffers` names further levels
+// the base model must offer (KRA-12101: the warm-up runs the mapped model at another level).
+export async function liveModelSelection(client, selection, { alsoOffers = [] } = {}) {
   const alias = baseLabId(selection.instanceId) === "antigravity" ? antigravityModelAlias(selection.model) : null;
   if (!alias) return selection;
   // B3 P3-2 on #117: a level that disagrees with the old id refuses, mapped or not.
@@ -1376,7 +1380,7 @@ export async function liveModelSelection(client, selection) {
   const target = provider.models.find((entry) => modelSlug(entry) === alias.model);
   const descriptors = target?.capabilities?.optionDescriptors;
   const level = Array.isArray(descriptors) ? descriptors.find((entry) => entry?.id === "thought_level") : undefined;
-  if (!level || !Array.isArray(level.options) || !alias.options.every((wanted) => level.options.some((choice) => choice?.id === wanted.value))) return selection;
+  if (!level || !Array.isArray(level.options) || ![...alias.options.map((wanted) => wanted.value), ...alsoOffers].every((wanted) => level.options.some((choice) => choice?.id === wanted))) return selection;
   const options = [...(selection.options ?? [])];
   for (const required of alias.options) {
     if (!options.some((entry) => entry.id === required.id)) options.push({ ...required });

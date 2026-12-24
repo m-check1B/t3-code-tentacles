@@ -234,6 +234,23 @@ export function resolveModelSelection({ instanceId, model, options, budget } = {
   return pinSelection(resolvedInstanceId, resolvedModel, explicit, budget);
 }
 
+/**
+ * KRA-12101: options and budget for a synthetic Antigravity warm-up turn. The turn only
+ * answers READY, so it runs at low thought_level whatever the caller asked for; T3 applies
+ * the real turn's thought_level in place on the same live session.
+ * Returns null when no override is safe: an omitted model (T3 would retain "low" on the
+ * thread) or a lab/model without the knob, such as a legacy effort-suffixed alias whose
+ * level is part of its id (the pairer first maps an alias T3 no longer lists). The caller's own selection is validated first, so an effort the
+ * policy refuses is still refused before the warm-up reaches T3.
+ */
+export function antigravityWarmupSelection({ instanceId, model, options, budget } = {}) {
+  if (typeof model !== "string" || model.trim().length === 0) return null;
+  if (budgetOptionId(instanceId, model.trim()) !== "thought_level") return null;
+  const kept = resolveModelSelection({ instanceId, model, options, budget }).options
+    .filter((entry) => entry.id !== "thought_level");
+  return { ...(kept.length > 0 ? { options: kept } : {}), budget: "low" };
+}
+
 function pinSelection(resolvedInstanceId, resolvedModel, explicit, budget) {
   if (budget !== undefined && budget !== null && budget !== "") {
     const resolvedBudget = requireNonEmptyString(budget, "budget");
