@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { requireFreshProviderContext } from "./fresh-provider-context.mjs";
 import { DEFAULT_T3_URL, DEFAULT_TOKEN_FILE, readToken, requireLoopbackUrl, tokenFileUnset } from "./config.mjs";
 import { PolicyRefusedError, policyDenialText } from "./managed-policy.mjs";
-import { archivedShellToV1, classifySteerRejectionExit, isUnknownTagError, isUnknownTagExit, nativeTurnResult, PATCHED_MESSAGE_METHOD, shellToV1, T3RpcRejectedError, threadDetailToV1, translateCommand, T3V2UnsupportedError, upstreamMessageStep, V2_PROTOCOL, V2_PROTOCOL_HEADER } from "./t3-v2.mjs";
+import { archivedShellToV1, classifySteerRejectionExit, isUnknownTagError, isUnknownTagExit, nativeTurnResult, PATCHED_MESSAGE_METHOD, sanitizeBackgroundSubagentsPayload, shellToV1, T3RpcRejectedError, threadDetailToV1, translateCommand, T3V2UnsupportedError, upstreamMessageStep, V2_PROTOCOL, V2_PROTOCOL_HEADER } from "./t3-v2.mjs";
 
 export const TURN_RESULT_PATH = "/api/orchestration/turn-result";
 const MAX_FRESH_PROVIDERS = 32;
@@ -564,6 +564,12 @@ export class T3Client {
       if (shellThread
         && shellThread.session?.activeTurnId === known.turnId
         && ["running", "starting"].includes(shellThread.session?.status)) {
+        const rawShellBg = sanitizeBackgroundSubagentsPayload(shellThread.backgroundSubagents);
+        const shellBackgroundSubagents = rawShellBg && rawShellBg.activeCount > 0 && rawShellBg.summary === null
+          && known.lastBackgroundSubagents?.activeCount === rawShellBg.activeCount
+          && known.lastBackgroundSubagents?.summary
+          ? { activeCount: rawShellBg.activeCount, summary: known.lastBackgroundSubagents.summary }
+          : rawShellBg;
         return {
           threadId: tuple.threadId,
           messageId: tuple.messageId,
@@ -575,6 +581,7 @@ export class T3Client {
           effort: known.effort,
           state: "pending",
           outputText: null,
+          ...(shellBackgroundSubagents ? { backgroundSubagents: shellBackgroundSubagents } : {}),
         };
       }
       this.pendingTurnIdentities.delete(key);
@@ -590,6 +597,7 @@ export class T3Client {
           instanceId: result.instanceId,
           model: result.model,
           effort: result.effort,
+          lastBackgroundSubagents: sanitizeBackgroundSubagentsPayload(result.backgroundSubagents),
         });
       } else {
         this.pendingTurnIdentities.delete(key);
