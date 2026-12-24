@@ -5,7 +5,7 @@ import { DEFAULT_STATE_DIR } from "./config.mjs";
 import { acquirePairStateLock } from "./pair-state.mjs";
 import { privateModeOk } from "./platform.mjs";
 import { classifyFailure } from "./failure-codes.mjs";
-import { safeResultId } from "./t3-v2.mjs";
+import { safeResultId, sanitizeBackgroundSubagentsPayload } from "./t3-v2.mjs";
 import { ANTIGRAVITY_WARMUP_PROMPT } from "./antigravity.mjs";
 
 export const DEFAULT_THREAD_EVENTS_DIRECTORY = path.join(DEFAULT_STATE_DIR, "thread-events");
@@ -529,7 +529,15 @@ export async function threadEvents(client, params, { directory = DEFAULT_THREAD_
     events.push(event); bytes += size;
   }
   const nextSequence = events.at(-1)?.sequence ?? afterSequence;
-  return { threadId, afterSequence, events, nextSequence, hasMore: nextSequence < view.length };
+  const backgroundSubagents = sanitizeBackgroundSubagentsPayload(response.thread.backgroundSubagents);
+  return {
+    threadId,
+    afterSequence,
+    events,
+    nextSequence,
+    hasMore: nextSequence < view.length,
+    ...(backgroundSubagents ? { backgroundSubagents } : {}),
+  };
 }
 
 /**

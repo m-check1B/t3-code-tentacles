@@ -24,7 +24,7 @@ import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
 import { antigravityWarmupSelection, requireContinueSelection, resolveModelSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
-import { hasAuthoritativeLiveProviderSession, isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, providerProcessState, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
+import { hasAuthoritativeLiveProviderSession, isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, projectBackgroundSubagents, providerProcessState, sanitizeBackgroundSubagentsPayload, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
   acquirePairStateLock,
   DEFAULT_PAIR_STATE_FILE,
@@ -2409,6 +2409,12 @@ export class LoopbackRuntimeAdapter {
           if (shellThread
             && shellThread.session?.activeTurnId === known.turnId
             && ["running", "starting"].includes(shellThread.session?.status)) {
+            const rawShellBg = sanitizeBackgroundSubagentsPayload(shellThread.backgroundSubagents);
+            const shellBackgroundSubagents = rawShellBg && rawShellBg.activeCount > 0 && rawShellBg.summary === null
+              && known.lastBackgroundSubagents?.activeCount === rawShellBg.activeCount
+              && known.lastBackgroundSubagents?.summary
+              ? { activeCount: rawShellBg.activeCount, summary: known.lastBackgroundSubagents.summary }
+              : rawShellBg;
             return {
               threadId: input.threadId,
               messageId: input.messageId,
@@ -2420,6 +2426,7 @@ export class LoopbackRuntimeAdapter {
               effort: known.effort,
               state: "pending",
               outputText: null,
+              ...(shellBackgroundSubagents ? { backgroundSubagents: shellBackgroundSubagents } : {}),
             };
           }
           this.pendingTurnIdentities.delete(identityKey);
@@ -2440,6 +2447,7 @@ export class LoopbackRuntimeAdapter {
           instanceId: result.instanceId ?? null,
           model: result.model ?? null,
           effort: result.effort ?? null,
+          lastBackgroundSubagents: sanitizeBackgroundSubagentsPayload(result.backgroundSubagents),
         });
       } else {
         this.pendingTurnIdentities.delete(identityKey);
@@ -2507,6 +2515,9 @@ export class LoopbackRuntimeAdapter {
       : null;
     const tokenUsage = sanitizeTokenUsage(result.tokenUsage);
     const contextUsage = sanitizeTokenUsage(result.contextUsage);
+    const backgroundSubagents = rawDetail !== null
+      ? (sanitizeBackgroundSubagentsPayload(result.backgroundSubagents) ?? projectBackgroundSubagents(rawDetail.projection))
+      : sanitizeBackgroundSubagentsPayload(result.backgroundSubagents);
     return {
       ...Object.fromEntries([...keys, "turnId", "assistantMessageId", "instanceId", "model", "effort", "state", "outputText"].map((key) => [key, result[key]])),
       ...(nativeFresh ? { freshProviderContext: true, nativeContextGeneration: result.nativeContextGeneration } : (warmupFresh ?? {})),
@@ -2517,6 +2528,7 @@ export class LoopbackRuntimeAdapter {
       ...(typed ?? {}),
       ...(failureDetail ? { failureDetail } : {}),
       ...(progress ? { progress } : {}),
+      ...(backgroundSubagents ? { backgroundSubagents } : {}),
     };
   }
   async sessionFailureDetail(threadId, prefetched = null) {

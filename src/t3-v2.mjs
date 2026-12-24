@@ -610,12 +610,16 @@ export function shellThreadToV1(thread) {
   if (!isRecord(thread) || typeof thread.id !== "string") throw new T3V2UnsupportedError("T3 V2 shell thread has no id");
   validateThreadEnums(thread);
   if (thread.pendingRuntimeRequest != null) requireEnum(thread.pendingRuntimeRequest.kind, REQUEST_KINDS, "runtime-request kind");
-  return v1Thread(thread, {
-    status: thread.status,
-    activeRunId: thread.activeRunId,
-    lastError: thread.lastError,
-    pendingKinds: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest.kind] : [],
-  });
+  const backgroundSubagents = projectShellBackgroundSubagents(thread);
+  return {
+    ...v1Thread(thread, {
+      status: thread.status,
+      activeRunId: thread.activeRunId,
+      lastError: thread.lastError,
+      pendingKinds: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest.kind] : [],
+    }),
+    ...(backgroundSubagents ? { backgroundSubagents } : {}),
+  };
 }
 
 /** V2 shell snapshot -> V1 read model ({ projects, threads, snapshotSequence }). */
@@ -937,6 +941,7 @@ export function threadDetailToV1(detail, threadId) {
     instanceId: summary.session.providerInstanceId,
   });
   const tokenUsage = selectLatestTokenUsage(projection);
+  const backgroundSubagents = projectBackgroundSubagents(projection, { runs });
   for (const message of projection.messages ?? []) requireEnum(message?.role, MESSAGE_ROLES, "message role");
   const messages = (projection.messages ?? [])
     .filter((message) => message.role === "user" || message.role === "assistant")
@@ -963,6 +968,7 @@ export function threadDetailToV1(detail, threadId) {
       providerThreads,
       ...(contextUsage ? { contextUsage } : {}),
       ...(tokenUsage ? { tokenUsage } : {}),
+      backgroundSubagents,
       queuedRunIds,
       orchestrationProtocol: V2_PROTOCOL,
       lifecycleWorkPending: hasPendingWork(projection, runs),
@@ -1056,11 +1062,12 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
   if (!isRecord(projection?.thread) || projection.thread.id !== threadId) throw new T3V2UnsupportedError(`T3 V2 thread ${threadId} projection identity mismatch`);
   const runs = validatedRuns(projection);
   const messages = Array.isArray(projection.messages) ? projection.messages : [];
+  const backgroundSubagents = projectBackgroundSubagents(projection, { runs });
   const { run, steered } = runForMessage(runs, messages, messageId);
   // A steered message's answer is its host run's: same turnId and assistant message.
   const base = { threadId, messageId, turnCommandId, ...(steered ? { deliveredAs: "steer" } : {}) };
   const empty = { turnId: null, assistantMessageId: null, instanceId: null, model: null, effort: null, outputText: null };
-  if (!run) return { ...base, ...empty, state: "pending" };
+  if (!run) return { ...base, ...empty, state: "pending", backgroundSubagents };
   const userRow = messages.find((message) => message?.id === messageId);
   if (userRow && (userRow.role !== "user" || (userRow.runId != null && userRow.runId !== run.id)))
     throw new T3V2UnsupportedError("T3 V2 message and run disagree");
@@ -1089,13 +1096,13 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
   // A host run's outcome is the steer's only once the steer is proven delivered.
   if (steered && state !== "pending") {
     const delivery = steerDelivery(projection, run, messageId, now);
-    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending", ...usageFields };
+    if (delivery !== "delivered") return { ...base, ...identity, assistantMessageId: null, outputText: null, state: delivery === "cancelled" ? "cancelled" : "pending", ...usageFields, backgroundSubagents };
   }
   const assistant = messages.filter((message) => message?.role === "assistant" && message.runId === run.id && message.streaming !== true && typeof message.text === "string").at(-1);
   if (state === "succeeded" && !assistant) {
-    return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh, ...usageFields };
+    return { ...base, ...identity, assistantMessageId: null, outputText: null, state: "failed", error: "assistant output missing", ...fresh, ...usageFields, backgroundSubagents };
   }
-  if (state === "succeeded") return { ...base, ...identity, assistantMessageId: safeResultId(assistant.id), outputText: assistant.text, state, ...fresh, ...usageFields };
+  if (state === "succeeded") return { ...base, ...identity, assistantMessageId: safeResultId(assistant.id), outputText: assistant.text, state, ...fresh, ...usageFields, backgroundSubagents };
   const failure = state === "failed"
     ? (Array.isArray(projection.turnItems) ? projection.turnItems : []).filter((item) => item?.runId === run.id && item.type === "error").at(-1)
     : undefined;
@@ -1104,6 +1111,7 @@ export function nativeTurnResult(detail, { threadId, messageId, turnCommandId },
     ...(typeof failure?.failure?.message === "string" ? { error: failure.failure.message } : {}),
     ...(state === "pending" ? {} : fresh),
     ...usageFields,
+    backgroundSubagents,
   };
 }
 
@@ -1279,4 +1287,274 @@ export function nativeTurnProgress(detail, { threadId, messageId }) {
     recentSteps: recentSteps.slice(-MAX_PROGRESS_RECENT_STEPS),
     updatedAt,
   };
+}
+
+// ── Background subagent telemetry (additive split-indicator contract) ──────
+
+export const MAX_BACKGROUND_SUBAGENTS = 64;
+export const MAX_BACKGROUND_SUBAGENT_SUMMARY_CHARS = 160;
+const ACTIVE_SUBAGENT_STATUSES = new Set(["pending", "running", "waiting"]);
+const SUBAGENT_ANSI_OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const SUBAGENT_ANSI_CSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const SUBAGENT_CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g;
+const SUBAGENT_SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
+  /\bgh[pousr]_[A-Za-z0-9_]{6,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{6,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{6,}/g,
+  /\bglpat-[A-Za-z0-9_-]{6,}/g,
+  /\bsk-[A-Za-z0-9_-]{6,}/g,
+  /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_.-]+/g,
+  /\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|session[_-]?key|secret[_-]?key)\s*=\s*[^\s,;'"`]+/gi,
+];
+const SUBAGENT_URL_USERINFO = /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi;
+
+function truncateCodeUnits(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  let end = maxChars - 1;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
+/** Return a bounded single-line display summary (<= 160 chars), or null when empty. */
+export function sanitizeSubagentSummary(raw) {
+  if (typeof raw !== "string") return null;
+  let cleaned = raw
+    .replace(SUBAGENT_ANSI_OSC, "")
+    .replace(SUBAGENT_ANSI_CSI, "")
+    .replace(SUBAGENT_CONTROL_CHARS, " ")
+    .replace(SUBAGENT_URL_USERINFO, "$1[redacted]@");
+  for (const pattern of SUBAGENT_SECRET_PATTERNS) {
+    cleaned = cleaned.replace(pattern, "[redacted]");
+  }
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return truncateCodeUnits(cleaned, MAX_BACKGROUND_SUBAGENT_SUMMARY_CHARS);
+}
+
+function formatSubagentSummary(labels) {
+  const unique = [];
+  const seen = new Set();
+  for (const label of labels) {
+    const clean = sanitizeSubagentSummary(label);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    unique.push(clean);
+  }
+  if (unique.length === 0) return null;
+  const maxListed = 3;
+  const joined = unique.length <= maxListed
+    ? unique.join(" · ")
+    : `${unique.slice(0, maxListed).join(" · ")} · +${unique.length - maxListed} more`;
+  return truncateCodeUnits(joined, MAX_BACKGROUND_SUBAGENT_SUMMARY_CHARS);
+}
+
+/** Defensive wire sanitizer for `{ activeCount, summary }` payloads. */
+export function sanitizeBackgroundSubagentsPayload(raw) {
+  if (!isRecord(raw)) return null;
+  const count = raw.activeCount;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+  const activeCount = Math.min(count, MAX_BACKGROUND_SUBAGENTS);
+  if (activeCount === 0) return { activeCount: 0, summary: null };
+  return { activeCount, summary: sanitizeSubagentSummary(raw.summary) };
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function parseTimestampMs(value) {
+  if (typeof value !== "string" || value.length === 0) return -Infinity;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+/**
+ * Derive bounded background subagent activity (`{ activeCount, summary }`) from a
+ * T3 V2 thread projection (`projection.subagents`, `projection.turnItems`, and
+ * `pendingBackgroundTasks`). Always returns `{ activeCount: 0, summary: null }`
+ * when no active subagents exist so Agent Jack clears stale counts immediately.
+ * Never reads subagent `prompt` or `result` fields.
+ */
+export function projectBackgroundSubagents(projection, { runs } = {}) {
+  if (!isRecord(projection)) return { activeCount: 0, summary: null };
+  const runList = Array.isArray(runs)
+    ? runs
+    : (Array.isArray(projection.runs) ? projection.runs.filter(isRecord) : []);
+  const rolledBack = new Set(
+    runList.filter((run) => isRecord(run) && run.status === "rolled_back" && typeof run.id === "string").map((run) => run.id),
+  );
+  const sortedRuns = [...runList].sort((left, right) => (left?.ordinal ?? 0) - (right?.ordinal ?? 0));
+  const latestRun = sortedRuns.at(-1);
+
+  const entries = [];
+  const activeAliases = new Map();
+  const terminalPrimaryAliases = new Set();
+  const terminalChildAliases = new Set();
+
+  const registerEntry = (aliases, label, updatedAtMs) => {
+    let existingIdx = null;
+    for (const alias of aliases) {
+      if (activeAliases.has(alias)) {
+        existingIdx = activeAliases.get(alias);
+        break;
+      }
+    }
+    if (existingIdx !== null) {
+      const entry = entries[existingIdx];
+      for (const alias of aliases) activeAliases.set(alias, existingIdx);
+      if (entry.label === null && label !== null) entry.label = label;
+      if (updatedAtMs > entry.updatedAtMs) entry.updatedAtMs = updatedAtMs;
+      return;
+    }
+    const idx = entries.length;
+    entries.push({ label, updatedAtMs, order: idx });
+    for (const alias of aliases) activeAliases.set(alias, idx);
+  };
+
+  const isSuppressedAsTerminal = (primaryAliases, childAliases) => {
+    if (primaryAliases.some((alias) => terminalPrimaryAliases.has(alias))) return true;
+    if (primaryAliases.length === 0 && childAliases.some((alias) => terminalChildAliases.has(alias))) return true;
+    return false;
+  };
+
+  // 1. Authoritative V2 `projection.subagents`.
+  const subagents = Array.isArray(projection.subagents) ? projection.subagents : [];
+  const deferredTerminalPrimary = [];
+  const deferredTerminalChild = [];
+  for (const agent of subagents) {
+    if (!isRecord(agent)) continue;
+    const primaryAliases = [];
+    const childAliases = [];
+    const id = nonEmptyString(agent.id);
+    if (id) primaryAliases.push(`subagent:${id}`);
+    const nativeId = isRecord(agent.nativeTaskRef) ? nonEmptyString(agent.nativeTaskRef.nativeId) : null;
+    if (nativeId) primaryAliases.push(`native:${nativeId}`);
+    const childThreadId = nonEmptyString(agent.childThreadId);
+    if (childThreadId) childAliases.push(`child:${childThreadId}`);
+
+    if ((typeof agent.runId === "string" && rolledBack.has(agent.runId))
+      || !ACTIVE_SUBAGENT_STATUSES.has(agent.status)) {
+      deferredTerminalPrimary.push(...primaryAliases);
+      deferredTerminalChild.push(...childAliases);
+      continue;
+    }
+    const label = sanitizeSubagentSummary(agent.title) ?? sanitizeSubagentSummary(agent.progress);
+    const updatedAtMs = Math.max(parseTimestampMs(agent.updatedAt), parseTimestampMs(agent.startedAt));
+    registerEntry([...primaryAliases, ...childAliases], label, updatedAtMs);
+  }
+  for (const alias of deferredTerminalPrimary) {
+    if (!activeAliases.has(alias)) terminalPrimaryAliases.add(alias);
+  }
+  for (const alias of deferredTerminalChild) {
+    if (!activeAliases.has(alias)) terminalChildAliases.add(alias);
+  }
+
+  // 2. Active `projection.turnItems` (`type === "subagent"`), deduplicated against `projection.subagents`.
+  const turnItems = Array.isArray(projection.turnItems) ? projection.turnItems : [];
+  const deferredTurnItemTerminalPrimary = [];
+  const deferredTurnItemTerminalChild = [];
+  for (const item of turnItems) {
+    if (!isRecord(item) || item.type !== "subagent") continue;
+    const primaryAliases = [];
+    const childAliases = [];
+    const subagentId = nonEmptyString(item.subagentId);
+    if (subagentId) primaryAliases.push(`subagent:${subagentId}`);
+    const nativeId = isRecord(item.nativeItemRef) ? nonEmptyString(item.nativeItemRef.nativeId) : null;
+    if (nativeId) primaryAliases.push(`native:${nativeId}`);
+    const childThreadId = nonEmptyString(item.childThreadId);
+    if (childThreadId) childAliases.push(`child:${childThreadId}`);
+    if (primaryAliases.length === 0 && childAliases.length === 0) {
+      const itemId = nonEmptyString(item.id);
+      if (itemId) primaryAliases.push(`item:${itemId}`);
+    }
+
+    if ((typeof item.runId === "string" && rolledBack.has(item.runId))
+      || !ACTIVE_SUBAGENT_STATUSES.has(item.status)) {
+      deferredTurnItemTerminalPrimary.push(...primaryAliases);
+      deferredTurnItemTerminalChild.push(...childAliases);
+      continue;
+    }
+    if (isSuppressedAsTerminal(primaryAliases, childAliases)) continue;
+    const label = sanitizeSubagentSummary(item.title) ?? sanitizeSubagentSummary(item.progress);
+    const updatedAtMs = Math.max(parseTimestampMs(item.updatedAt), parseTimestampMs(item.startedAt));
+    registerEntry([...primaryAliases, ...childAliases], label, updatedAtMs);
+  }
+  for (const alias of deferredTurnItemTerminalPrimary) {
+    if (!activeAliases.has(alias)) terminalPrimaryAliases.add(alias);
+  }
+  for (const alias of deferredTurnItemTerminalChild) {
+    if (!activeAliases.has(alias)) terminalChildAliases.add(alias);
+  }
+
+  // 3. Pending subagent background tasks on active providerThreads / thread (skipped if latest run rolled back).
+  if (latestRun?.status !== "rolled_back") {
+    const activeProviderThreadId = nonEmptyString(projection.thread?.activeProviderThreadId);
+    const allProviderThreads = Array.isArray(projection.providerThreads) ? projection.providerThreads.filter(isRecord) : [];
+    const providerThreads = activeProviderThreadId
+      ? allProviderThreads.filter((provider) => provider.id === activeProviderThreadId)
+      : allProviderThreads.filter((provider) => provider.status === undefined || LIVE_PROVIDER_THREAD_STATUS_SET.has(provider.status));
+    const taskLists = [
+      ...providerThreads.map((provider) => provider.pendingBackgroundTasks),
+      projection.thread?.pendingBackgroundTasks,
+    ];
+    for (const tasks of taskLists) {
+      if (!Array.isArray(tasks)) continue;
+      for (const task of tasks) {
+        if (!isRecord(task) || task.kind !== "subagent") continue;
+        const primaryAliases = [];
+        const childAliases = [];
+        const taskId = nonEmptyString(task.taskId);
+        if (taskId) {
+          primaryAliases.push(`subagent:${taskId}`);
+          primaryAliases.push(`native:${taskId}`);
+        }
+        const childThreadId = nonEmptyString(task.childThreadId);
+        if (childThreadId) childAliases.push(`child:${childThreadId}`);
+        if (isSuppressedAsTerminal(primaryAliases, childAliases)) continue;
+        const label = sanitizeSubagentSummary(task.description);
+        registerEntry([...primaryAliases, ...childAliases], label, -Infinity);
+      }
+    }
+  }
+
+  if (entries.length === 0) {
+    return { activeCount: 0, summary: null };
+  }
+  const activeCount = Math.min(entries.length, MAX_BACKGROUND_SUBAGENTS);
+  const ordered = [...entries].sort((left, right) => {
+    if (right.updatedAtMs !== left.updatedAtMs) return right.updatedAtMs - left.updatedAtMs;
+    return left.order - right.order;
+  });
+  const summary = formatSubagentSummary(ordered.map((entry) => entry.label).filter(Boolean));
+  return { activeCount, summary };
+}
+
+/**
+ * Derive optional background subagent telemetry from a T3 V2 shell thread summary
+ * (`runningSubagentCount` / `pendingBackgroundTasks`). Returns `null` when the shell
+ * payload does not provide an authoritative count and has no active subagent tasks
+ * (preventing false `0` clears when `runningSubagentCount` is omitted during active runs).
+ */
+export function projectShellBackgroundSubagents(shellThread) {
+  if (!isRecord(shellThread)) return null;
+  const hasCount = typeof shellThread.runningSubagentCount === "number"
+    && Number.isInteger(shellThread.runningSubagentCount)
+    && shellThread.runningSubagentCount >= 0;
+  const subagentTasks = Array.isArray(shellThread.pendingBackgroundTasks)
+    ? shellThread.pendingBackgroundTasks.filter((task) => isRecord(task) && task.kind === "subagent")
+    : [];
+  if (!hasCount && subagentTasks.length === 0) return null;
+  const activeCount = Math.min(
+    MAX_BACKGROUND_SUBAGENTS,
+    Math.max(hasCount ? shellThread.runningSubagentCount : 0, subagentTasks.length),
+  );
+  if (activeCount <= 0) return { activeCount: 0, summary: null };
+  const summary = formatSubagentSummary(subagentTasks.map((task) => task.description).filter(Boolean));
+  return { activeCount, summary };
 }
