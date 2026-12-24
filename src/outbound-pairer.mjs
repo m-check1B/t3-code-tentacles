@@ -17,12 +17,12 @@ import { executeHarnessProbe } from "./harness-probe-exec.mjs";
 import { refusalOf } from "./refusal-codes.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { continueThread, doctor, labVersion, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
+import { continueThread, doctor, labVersion, liveModelSelection, originate, originateLookup, probeTalkCapabilities } from "./bridge.mjs";
 import { requireFreshFlags, requireFreshProviderContext } from "./fresh-provider-context.mjs";
 import { observe, REPORT_MODEL_LABEL, threadReportFailure, threadReportStatus, threadSessionStop } from "./orchestrate.mjs";
 import { classifyFailure, failure } from "./failure-codes.mjs";
 import { PluginInventoryCache } from "./plugin-inventory.mjs";
-import { antigravityWarmupSelection, requireContinueSelection } from "./model-selection.mjs";
+import { antigravityWarmupSelection, requireContinueSelection, resolveModelSelection } from "./model-selection.mjs";
 import { readBoundedWebSocketData, readOrchestrationSnapshot, requireFullThreadId, T3AuthError } from "./t3-client.mjs";
 import { hasAuthoritativeLiveProviderSession, isV2Thread, nativeTurnProgress, nativeTurnResult, nativeWarmupFreshProof, providerProcessState, sanitizeTokenUsage, threadDetailToV1, V2_PROTOCOL } from "./t3-v2.mjs";
 import {
@@ -31,7 +31,7 @@ import {
   writePairPresence,
 } from "./pair-state.mjs";
 import { boundDoctorInventories, withoutDoctorInventories } from "./inventory-budget.mjs";
-import { ANTIGRAVITY_WARMUP_PROMPT, antigravityContinueWarmupIds, antigravityRealTurnIds, antigravityWarmupKey } from "./antigravity.mjs";
+import { ANTIGRAVITY_WARMUP_PROMPT, antigravityContinueWarmupIds, antigravityModelAlias, antigravityRealTurnIds, antigravityWarmupKey } from "./antigravity.mjs";
 import { defaultAdoptedThreadsFile, isAdoptedThread } from "./adopted-threads.mjs";
 import { createAntigravityMcpProxy } from "./antigravity-mcp-proxy.mjs";
 import { createThreadLock, requireInterruptParams, TurnInterrupter } from "./turn-interrupt.mjs";
@@ -63,6 +63,8 @@ const MAX_TURN_GENERATIONS = 512;
 const DEFAULT_ANTIGRAVITY_IDLE_TTL_MS = 90_000;
 const DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS = 4_000;
 const DEFAULT_ANTIGRAVITY_TOOLS_SETTLE_MS = 50;
+// With the default 24 s warm-up timeout this ends a warm-up wait at 28.5 s, below Sphere's 30 s relay timeout.
+const MAX_WARMUP_LATE_GRACE_MS = 4_500;
 // KRA-12101: a warm-up is always among the newest user turns, so its reads never need full history.
 const WARMUP_MAX_USER_TURNS = 4;
 const REPLAY_CHECK_MAX_USER_TURNS = 10;
@@ -1077,11 +1079,32 @@ export class LoopbackRuntimeAdapter {
       throw new Error("Antigravity warm-up did not establish fresh provider context");
     }
     const deadline = Date.now() + this.antigravityWarmupTimeoutMs;
-    // KRA-12101: a warm-up that succeeds at the deadline still gets one full MCP discovery wait.
-    const lateGraceMs = Math.max(
+    // KRA-12101: one shared, absolute end for everything after the deadline (final check,
+    // interrupt, late rescue): room for a full MCP discovery wait, but never stacked per step.
+    const lateGraceMs = Math.min(MAX_WARMUP_LATE_GRACE_MS, Math.max(
       1_500,
-      (Number.isFinite(this.antigravityDiscoveryWaitMs) ? this.antigravityDiscoveryWaitMs : DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS) + 1_000,
-    );
+      (Number.isFinite(this.antigravityDiscoveryWaitMs) ? this.antigravityDiscoveryWaitMs : DEFAULT_ANTIGRAVITY_DISCOVERY_WAIT_MS) + 500,
+    ));
+    const lateDeadline = deadline + lateGraceMs;
+    // Every T3 read of this wait ends at lateDeadline or on abort, even when the client ignores
+    // the signal; the client's own HTTP timeout alone is 15 s.
+    const cappedRead = async (read) => {
+      const remaining = lateDeadline - Date.now();
+      if (signal?.aborted || remaining <= 0) throw new Error("Antigravity warm-up read stopped");
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      const timer = setTimeout(stop, remaining);
+      signal?.addEventListener("abort", stop, { once: true });
+      try {
+        const stopped = new Promise((_resolve, reject) => {
+          controller.signal.addEventListener("abort", () => reject(new Error("Antigravity warm-up read stopped")), { once: true });
+        });
+        return await Promise.race([read(controller.signal), stopped]);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", stop);
+      }
+    };
     const sleep = async (ms) => {
       if (signal?.aborted || !Number.isFinite(ms) || ms <= 0) return;
       try { await delay(ms, undefined, { signal }); } catch {}
@@ -1129,10 +1152,11 @@ export class LoopbackRuntimeAdapter {
       && typeof this.client.protocol === "function"
       && typeof this.client.talkCapabilities === "function") {
       if (this.client.turnResultSource === undefined) {
-        try { await this.client.talkCapabilities({ signal }); } catch { /* fall back to standard path */ }
+        try { await cappedRead((readSignal) => this.client.talkCapabilities({ signal: readSignal })); } catch { /* fall back to standard path */ }
       }
       try {
-        isNativeV2 = this.client.turnResultSource === "native-v2" && await this.client.protocol({ signal }) === V2_PROTOCOL;
+        isNativeV2 = this.client.turnResultSource === "native-v2"
+          && await cappedRead((readSignal) => this.client.protocol({ signal: readSignal })) === V2_PROTOCOL;
       } catch {
         isNativeV2 = false;
       }
@@ -1149,9 +1173,9 @@ export class LoopbackRuntimeAdapter {
       try {
         let match;
         if (typeof this.client.threadShell === "function") {
-          match = await this.client.threadShell(turn.threadId, { fresh: true, signal });
+          match = await cappedRead((readSignal) => this.client.threadShell(turn.threadId, { fresh: true, signal: readSignal }));
         } else {
-          const snapshot = await this.client.shell({ signal });
+          const snapshot = await cappedRead((readSignal) => this.client.shell({ signal: readSignal }));
           match = (Array.isArray(snapshot?.threads) ? snapshot.threads : [])
             .find((entry) => isRecord(entry) && entry.id === turn.threadId);
         }
@@ -1163,15 +1187,15 @@ export class LoopbackRuntimeAdapter {
     const readResult = async () => {
       const tuple = { threadId: turn.threadId, messageId: turn.messageId, turnCommandId: turn.turnCommandId };
       if (isNativeV2) {
-        const rawDetail = await this.readNativeThreadDetail(turn.threadId, { signal });
+        const rawDetail = await cappedRead((readSignal) => this.readNativeThreadDetail(turn.threadId, { signal: readSignal }));
         return {
           result: nativeTurnResult(rawDetail, tuple, { now: this.now() }),
           thread: threadDetailToV1(rawDetail, turn.threadId).thread,
         };
       }
-      const result = typeof this.client.turnResult === "function"
-        ? await this.client.turnResult(tuple)
-        : await this.client.request("/api/orchestration/turn-result", { method: "POST", body: tuple });
+      const result = await cappedRead((readSignal) => (typeof this.client.turnResult === "function"
+        ? this.client.turnResult(tuple, { signal: readSignal })
+        : this.client.request("/api/orchestration/turn-result", { method: "POST", body: tuple, signal: readSignal })));
       return { result, thread: null };
     };
     const interruptWarmup = async () => {
@@ -1184,7 +1208,7 @@ export class LoopbackRuntimeAdapter {
           messageId: turn.messageId,
           turnCommandId: turn.turnCommandId,
           reason: "user_stop",
-        }, { totalBudgetMs: 3_000 });
+        }, { totalBudgetMs: Math.min(3_000, Math.max(500, lateDeadline - Date.now())) });
       } catch {
         return null; /* best effort, never leak secrets */
       }
@@ -1200,10 +1224,10 @@ export class LoopbackRuntimeAdapter {
           try {
             // Native V2 first: client.thread() is an unbounded full-history read there.
             if (isNativeV2) {
-              const rawDetail = await this.readNativeThreadDetail(turn.threadId, { signal });
+              const rawDetail = await cappedRead((readSignal) => this.readNativeThreadDetail(turn.threadId, { signal: readSignal }));
               if (sessionIsIdle(threadDetailToV1(rawDetail, turn.threadId).thread)) return true;
             } else if (canReadThread) {
-              const response = await this.client.thread(turn.threadId);
+              const response = await cappedRead(() => this.client.thread(turn.threadId));
               const thread = response?.thread ?? response;
               if (sessionIsIdle(thread)) return true;
             } else {
@@ -1263,6 +1287,7 @@ export class LoopbackRuntimeAdapter {
           try { observation = await readResult(); } catch { observation = null; }
           const result = observation?.result ?? null;
           if (isRecord(result) && typeof result.state === "string" && result.state !== "pending") {
+            if (Date.now() >= deadline) break; // the read crossed the deadline: the final check has the late grace
             const settled = await evaluateResult(result, deadline, observation?.thread ?? null);
             if (settled === null) break;
             return settled;
@@ -1270,7 +1295,7 @@ export class LoopbackRuntimeAdapter {
         }
       } else if (canReadThread) {
         let response = null;
-        try { response = await this.client.thread(turn.threadId); } catch { response = null; }
+        try { response = await cappedRead(() => this.client.thread(turn.threadId)); } catch { response = null; }
         if (response !== null) {
           const thread = response?.thread ?? response;
           if (!Array.isArray(thread?.messages)) {
@@ -1296,16 +1321,21 @@ export class LoopbackRuntimeAdapter {
       await sleep(Math.min(this.antigravityWarmupPollMs, Math.max(0, deadline - Date.now())));
     }
 
-    // A warm-up that completed between the last poll and the deadline must be reused, not interrupted.
-    // evaluateResult still enforces the fresh receipt and the tools/list gate.
-    if (canTurnResult && !signal?.aborted) {
-      let final = null;
-      try { final = await readResult(); } catch { final = null; }
-      if (isRecord(final?.result) && final.result.state === "succeeded") {
-        const settled = await evaluateResult(final.result, Date.now() + lateGraceMs, final.thread);
-        if (settled) return settled;
-      }
-    }
+    // Reads and evaluates once more against the shared lateDeadline. evaluateResult still enforces
+    // the fresh receipt and the tools/list gate. Nothing settles after lateDeadline or an abort:
+    // the relay may already have answered the caller, so the real turn must not start.
+    const settleLate = async (acceptedStates) => {
+      if (!canTurnResult || signal?.aborted || Date.now() >= lateDeadline) return null;
+      let observation = null;
+      try { observation = await readResult(); } catch { return null; }
+      if (!isRecord(observation?.result) || !acceptedStates.includes(observation.result.state)) return null;
+      const settled = await evaluateResult(observation.result, lateDeadline, observation.thread);
+      return signal?.aborted || Date.now() >= lateDeadline ? null : settled;
+    };
+    // A warm-up that ended between the last poll and the deadline is reused (or reported as
+    // failed) instead of interrupted.
+    const final = await settleLate(["succeeded", "failed", "cancelled"]);
+    if (final) return final;
 
     const interruptRes = await interruptWarmup();
     const warmupSettled = interruptRes?.status === "cancelled" || interruptRes?.status === "already_terminal";
@@ -1320,13 +1350,10 @@ export class LoopbackRuntimeAdapter {
     // If a cold antigravity acp warm-up completed right at the deadline so interrupt
     // observed already_terminal/succeeded, verify and reuse it instead of dropping the
     // real user turn and leaving an orphaned session reset.
-    if (canTurnResult && interruptRes?.status === "already_terminal" && interruptRes?.outcome === "succeeded") {
-      let late = null;
-      try { late = await readResult(); } catch { late = null; }
-      if (isRecord(late?.result) && late.result.state === "succeeded") {
-        const settled = await evaluateResult(late.result, Date.now() + lateGraceMs, late.thread);
-        if (settled) return settled;
-      }
+    if (interruptRes?.status === "already_terminal" && interruptRes?.outcome === "succeeded") {
+      const late = await settleLate(["succeeded"]);
+      if (late) return late;
+      if (signal?.aborted) throw new Error("Antigravity session warm-up cancelled");
     }
     throw new Error("Antigravity session warm-up timed out");
   }
@@ -1350,19 +1377,34 @@ export class LoopbackRuntimeAdapter {
     return false;
   }
 
+  // KRA-12101: model, options and budget of a warm-up turn. It only has to answer READY, so it
+  // runs at low effort; the real turn restores the caller's exact selection. An omitted model
+  // gets no override, because T3 would retain "low" on the thread.
+  async warmupSelectionFor({ instanceId, model, options, budget }) {
+    const given = {
+      ...(model !== undefined ? { model } : {}),
+      ...(options !== undefined ? { options } : {}),
+      ...(budget !== undefined ? { budget } : {}),
+    };
+    const low = antigravityWarmupSelection({ instanceId, model, options, budget });
+    if (low) return { model, ...low };
+    if (instanceId !== "antigravity" || typeof model !== "string" || !antigravityModelAlias(model.trim())) return given;
+    // An effort-suffixed alias stays as given while T3 still lists it (its level is its id).
+    // Once T3 lists only the base id, the real turn is sent as base id + thought_level, so the
+    // warm-up uses that same base id at low.
+    const alias = resolveModelSelection({ instanceId, model, options, budget });
+    const mapped = await liveModelSelection(this.client, alias, { alsoOffers: ["low"] });
+    return mapped.model === alias.model ? given : { model: mapped.model, ...antigravityWarmupSelection(mapped) };
+  }
+
   async originateWarmAntigravity(admitted, { servers } = {}) {
     const needsFresh = admitted.freshProviderContext === true;
     const requiredServerName = this.requiredDiscoveryServer(servers);
     let activeGeneration = this.antigravityProxy?.generationFor?.(admitted.workspace) ?? null;
     const warmupKey = typeof admitted.idempotencyKey === "string" ? antigravityWarmupKey(admitted.idempotencyKey) : undefined;
     const deterministicIds = typeof admitted.idempotencyKey === "string" ? antigravityRealTurnIds(admitted.idempotencyKey) : {};
-    // KRA-12101: the warm-up only has to answer READY, so it never inherits the caller's
-    // effort; realParams below restores the exact caller selection on the real turn.
-    const { options: callerOptions, budget: callerBudget, ...warmupBase } = admitted;
-    const warmupSelection = antigravityWarmupSelection(admitted) ?? {
-      ...(callerOptions !== undefined ? { options: callerOptions } : {}),
-      ...(callerBudget !== undefined ? { budget: callerBudget } : {}),
-    };
+    const { model: _model, options: _options, budget: _budget, ...warmupBase } = admitted;
+    const warmupSelection = await this.warmupSelectionFor(admitted);
     const warmup = await this.originateImpl(this.client, {
       ...warmupBase,
       ...warmupSelection,
@@ -1421,7 +1463,6 @@ export class LoopbackRuntimeAdapter {
           threadId: warmup.threadId,
           message: ANTIGRAVITY_WARMUP_PROMPT,
           instanceId: admitted.instanceId,
-          ...(admitted.model !== undefined ? { model: admitted.model } : {}),
           ...warmupSelection,
           runtimeMode: admitted.runtimeMode,
           ...(needsFresh ? { freshProviderContext: true } : {}),
@@ -1774,15 +1815,6 @@ export class LoopbackRuntimeAdapter {
               })
               : { turnCommandId: randomUUID(), messageId: randomUUID() });
             const attempt0Ids = makeWarmupIds(0);
-            // KRA-12101: a warm-up runs at low effort only when the caller named a model, because
-            // then the real turn restores the caller's effort. With an omitted selection T3 would
-            // retain the warm-up's "low" on the thread, so that warm-up sends no override.
-            const warmupSelection = antigravityWarmupSelection({
-              instanceId: effectiveInstanceId, model: input.model, options: input.options, budget: input.budget,
-            }) ?? {
-              ...(input.options !== undefined ? { options: input.options } : {}),
-              ...(input.budget !== undefined ? { budget: input.budget } : {}),
-            };
             const controller = new AbortController();
             const warmupEntry = {
               controller,
@@ -1799,6 +1831,9 @@ export class LoopbackRuntimeAdapter {
             let warmed = false;
             let discoveryObserved = false;
             try {
+              const warmupSelection = await this.warmupSelectionFor({
+                instanceId: effectiveInstanceId, model: input.model, options: input.options, budget: input.budget,
+              });
               // P1-25: Reconcile an existing synthetic warm-up for this exact operation before creating another.
               const existingWarmupMsg = hasRealIdentity && Array.isArray(scoped.thread?.messages)
                 ? scoped.thread.messages.find((entry) => entry?.id === attempt0Ids.messageId)
@@ -1815,7 +1850,6 @@ export class LoopbackRuntimeAdapter {
                   threadId: input.threadId,
                   message: ANTIGRAVITY_WARMUP_PROMPT,
                   instanceId: effectiveInstanceId,
-                  ...(input.model !== undefined ? { model: input.model } : {}),
                   ...warmupSelection,
                   runtimeMode: input.runtimeMode,
                   ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),
@@ -1868,7 +1902,6 @@ export class LoopbackRuntimeAdapter {
                     threadId: input.threadId,
                     message: ANTIGRAVITY_WARMUP_PROMPT,
                     instanceId: effectiveInstanceId,
-                    ...(input.model !== undefined ? { model: input.model } : {}),
                     ...warmupSelection,
                     runtimeMode: input.runtimeMode,
                     ...(moveFreshToWarmup ? { freshProviderContext: true } : {}),

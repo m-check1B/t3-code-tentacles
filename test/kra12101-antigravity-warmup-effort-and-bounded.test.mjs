@@ -22,6 +22,11 @@ const SCOPE = Object.freeze({
 });
 const MODEL = "gemini-4-neon";
 const LEGACY_ALIAS = "gemini-4-argon-high";
+const ALIAS_BASE = "gemini-4-argon";
+const baseModel = (...levels) => ({
+  slug: ALIAS_BASE,
+  capabilities: { optionDescriptors: [{ id: "thought_level", options: levels.map((id) => ({ id })) }] },
+});
 const FULL_PATH = `/api/orchestration/threads/${THREAD_ID}`;
 const DISCOVERY_REFUSAL = "Antigravity Jack tools were not discovered during warm-up; try again";
 
@@ -42,6 +47,7 @@ async function makeRig(t, {
   onWarmup = ({ complete, listTools }) => { complete(); void listTools(); },
   boundedClient = true,
   shellFails = () => false,
+  models = [{ slug: MODEL }, { slug: LEGACY_ALIAS }],
   ...adapterOptions
 } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kra12101-")));
@@ -143,7 +149,7 @@ async function makeRig(t, {
     if (method === "server.getConfig") {
       return {
         environment: { orchestrationProtocolVersion: 2, capabilities: { freshContext: true } },
-        providers: [{ instanceId: "antigravity", enabled: true, installed: true, models: [{ slug: MODEL }, { slug: LEGACY_ALIAS }] }],
+        providers: [{ instanceId: "antigravity", enabled: true, installed: true, models }],
       };
     }
     dispatches.push({ ...payload, toolsListed: proxy.hasObservedToolsList(workspace, { serverName: "jack", minGeneration: proxy.generationFor(workspace) }) });
@@ -292,17 +298,50 @@ test("KRA-12101: originate refuses an effort above high before the low-effort wa
   assert.deepEqual(rig.dispatches, []);
 });
 
-test("KRA-12101: a legacy effort-suffixed alias keeps the caller's selection on every warm-up", async (t) => {
-  const caller = { model: LEGACY_ALIAS, budget: "high", options: [{ id: "mode", value: "agent" }] };
-  for (const op of ["continue", "originate"]) {
-    const rig = await makeRig(t, { onWarmup: recoverOnSecond, antigravityDiscoveryWaitMs: 250 });
-    await (op === "continue"
-      ? rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...caller }))
-      : rig.adapter.originate(rig.originateInput(caller)));
-    assert.equal(rig.starts().length, 3, `${op}: primary, recovery and real turn`);
-    assert.deepEqual(rig.params.filter((entry) => entry.message === ANTIGRAVITY_WARMUP_PROMPT).map(selectionFields), [caller, caller], op);
-    for (const start of rig.starts()) assert.equal(optionValue(start.modelSelection, "thought_level"), undefined, op);
+const ALIAS_CALLER = Object.freeze({ model: LEGACY_ALIAS, budget: "high", options: [{ id: "mode", value: "agent" }] });
+async function runAlias(t, op, models) {
+  const rig = await makeRig(t, { models, onWarmup: recoverOnSecond, antigravityDiscoveryWaitMs: 250 });
+  await (op === "continue"
+    ? rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...ALIAS_CALLER }))
+    : rig.adapter.originate(rig.originateInput(ALIAS_CALLER)));
+  assert.deepEqual(rig.starts().map((entry) => entry.text), [ANTIGRAVITY_WARMUP_PROMPT, ANTIGRAVITY_WARMUP_PROMPT, "Real question"], `${op}: primary, recovery, real`);
+  assert.deepEqual(selectionFields(rig.params.findLast((entry) => entry.message === "Real question")), ALIAS_CALLER, `${op}: real turn untouched`);
+  return rig;
+}
+
+test("KRA-12101: a legacy alias T3 still lists keeps the caller's selection on every warm-up, without a level conflict", async (t) => {
+  // T3 lists only the alias, or both ids.
+  for (const models of [[{ slug: LEGACY_ALIAS }], [{ slug: LEGACY_ALIAS }, baseModel("low", "medium", "high")]]) {
+    for (const op of ["continue", "originate"]) {
+      const rig = await runAlias(t, op, models);
+      assert.deepEqual(rig.params.filter((entry) => entry.message === ANTIGRAVITY_WARMUP_PROMPT).map(selectionFields), [ALIAS_CALLER, ALIAS_CALLER], op);
+      for (const start of rig.starts()) {
+        assert.equal(start.modelSelection.model, LEGACY_ALIAS);
+        assert.equal(optionValue(start.modelSelection, "thought_level"), undefined, op);
+      }
+    }
   }
+});
+
+test("KRA-12101: a legacy alias T3 lists only as its base id warms up on the base id at low, real turn on it at the alias level", async (t) => {
+  for (const op of ["continue", "originate"]) {
+    const rig = await runAlias(t, op, [baseModel("low", "medium", "high")]);
+    assert.deepEqual(rig.starts().map((entry) => entry.modelSelection.model), [ALIAS_BASE, ALIAS_BASE, ALIAS_BASE], op);
+    assert.deepEqual(rig.starts().map((entry) => optionValue(entry.modelSelection, "thought_level")), ["low", "low", "high"], op);
+    assert.deepEqual(rig.starts().map((entry) => optionValue(entry.modelSelection, "mode")), ["agent", "agent", "agent"], op);
+  }
+  // A base model that does not offer low gets no level T3 would refuse.
+  const noLow = await runAlias(t, "continue", [baseModel("medium", "high")]);
+  assert.deepEqual(noLow.starts().map((entry) => optionValue(entry.modelSelection, "thought_level")), ["high", "high", "high"]);
+});
+
+test("KRA-12101: a legacy alias that conflicts with an explicit level is refused before the warm-up reaches T3", async (t) => {
+  const rig = await makeRig(t, { models: [baseModel("low", "medium", "high")] });
+  await assert.rejects(
+    rig.adapter.originate(rig.originateInput({ model: LEGACY_ALIAS, options: [{ id: "thought_level", value: "low" }] })),
+    /conflicts with option thought_level/,
+  );
+  assert.deepEqual(rig.dispatches, []);
 });
 
 test("KRA-12101: an omitted-selection continue leaves T3's retained selection alone", async (t) => {
@@ -434,4 +473,97 @@ test("KRA-12101: the final check still enforces the tools/list gate and the fres
   await assert.rejects(wait(), /did not establish fresh provider context/);
   run.freshContext = true;
   assert.equal((await wait()).freshProof.warmupTurnId, "run-warm");
+});
+
+// A warm-up turn already on the thread, for driving waitForAntigravityWarmup directly.
+function addWarmup(rig, status) {
+  const run = { id: "run-warm", ordinal: 2, status, providerInstanceId: "antigravity", userMessageId: "m-warm" };
+  rig.runs.push(run);
+  rig.messages.push({ id: "m-warm", role: "user", runId: run.id, text: ANTIGRAVITY_WARMUP_PROMPT });
+  rig.messages.push({ id: "a-warm", role: "assistant", runId: run.id, text: "READY", streaming: false });
+  return run;
+}
+const waitWarmup = (rig, options) => rig.adapter.waitForAntigravityWarmup({ threadId: THREAD_ID, messageId: "m-warm", turnCommandId: "c-warm" }, options);
+// One poll at the start, then a sleep to the 60 ms deadline. The late grace is the 1500 ms minimum.
+const LATE = Object.freeze({ antigravityWarmupTimeoutMs: 60, antigravityWarmupPollMs: 1_000, antigravityDiscoveryWaitMs: 100 });
+async function timed(promise) {
+  const startedAt = Date.now();
+  let error = null;
+  let value;
+  try { value = await promise; } catch (caught) { error = caught; }
+  return { error, value, ms: Date.now() - startedAt };
+}
+
+test("KRA-12101: the late grace is one shared 4.5 s window at default settings, even while the session stays busy", async (t) => {
+  const rig = await makeRig(t, { ...LATE, antigravityDiscoveryWaitMs: undefined, antigravityWarmupPollMs: 20 });
+  addWarmup(rig, "completed");
+  rig.runs.push({ id: "run-other", ordinal: 3, status: "running", providerInstanceId: "antigravity", userMessageId: "m-other" });
+  const budgets = [];
+  const interrupt = rig.adapter.interrupter.interruptLockFree.bind(rig.adapter.interrupter);
+  rig.adapter.interrupter.interruptLockFree = (input, options) => { budgets.push(options.totalBudgetMs); return interrupt(input, options); };
+  const { error, ms } = await timed(waitWarmup(rig));
+  assert.equal(error?.message, "Antigravity session warm-up timed out");
+  assert.ok(ms >= 4_500 && ms < 5_500, `60 ms deadline + 4500 ms grace + short cleanup, got ${ms} ms`);
+  assert.deepEqual(budgets, [500], "only the tight cleanup budget is left after the shared deadline");
+});
+
+test("KRA-12101: a warm-up that settles after the shared late deadline is never rescued", async (t) => {
+  const rig = await makeRig(t, LATE);
+  const run = addWarmup(rig, "running");
+  let readsAtInterrupt;
+  rig.adapter.interrupter.interruptLockFree = async (_input, { totalBudgetMs }) => {
+    assert.ok(totalBudgetMs >= 500 && totalBudgetMs <= 1_500, `interrupt stays inside the grace: ${totalBudgetMs}`);
+    await sleep(1_600);
+    run.status = "completed";
+    readsAtInterrupt = rig.reads.bounded.length;
+    return { status: "already_terminal", outcome: "succeeded" };
+  };
+  const { error } = await timed(waitWarmup(rig));
+  assert.equal(error?.message, "Antigravity session warm-up timed out");
+  assert.equal(rig.reads.bounded.length, readsAtInterrupt, "no result read after the shared late deadline");
+});
+
+test("KRA-12101: a hung final read that ignores its signal ends at the shared late deadline", async (t) => {
+  const rig = await makeRig(t, LATE);
+  addWarmup(rig, "running");
+  await rig.client.talkCapabilities();
+  rig.client.threadDetailBounded = () => new Promise(() => {});
+  rig.adapter.interrupter.interruptLockFree = async () => null;
+  const { error, ms } = await timed(waitWarmup(rig));
+  assert.equal(error?.message, "Antigravity session warm-up timed out");
+  assert.ok(ms >= 1_500 && ms < 2_300, `capped at 1560 ms, got ${ms} ms`);
+});
+
+test("KRA-12101: a Stop during the final check cancels at once and never reports a warmed session", async (t) => {
+  for (const phase of ["read", "discovery"]) {
+    const rig = await makeRig(t, { ...LATE, antigravityDiscoveryWaitMs: 1_000 });
+    const run = addWarmup(rig, "running");
+    await rig.client.talkCapabilities();
+    setTimeout(() => { run.status = "completed"; }, 30);
+    if (phase === "read") rig.client.threadDetailBounded = () => new Promise(() => {});
+    let discoveryWaits = 0;
+    rig.proxy.waitForDiscovery = (_workspace, { signal }) => new Promise((resolve) => {
+      discoveryWaits += 1;
+      signal.addEventListener("abort", () => resolve(true), { once: true }); // tools/list lands with the Stop
+    });
+    rig.adapter.interrupter.interruptLockFree = async () => ({ status: "already_terminal", outcome: "succeeded" });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 250);
+    const { error, value, ms } = await timed(waitWarmup(rig, { signal: controller.signal, workspace: rig.workspace, requiredServerName: "jack" }));
+    assert.equal(value, undefined, phase);
+    assert.equal(error?.message, "Antigravity session warm-up cancelled", phase);
+    assert.equal(discoveryWaits, phase === "discovery" ? 1 : 0, "the Stop landed in the intended phase");
+    assert.ok(ms < 1_000, `${phase}: ${ms} ms`);
+  }
+});
+
+test("KRA-12101: a warm-up that failed or was cancelled by the deadline reports warmed:false without an interrupt", async (t) => {
+  for (const status of ["failed", "cancelled"]) {
+    const rig = await makeRig(t, LATE);
+    const run = addWarmup(rig, "running");
+    setTimeout(() => { run.status = status; }, 30);
+    rig.adapter.interrupter.interruptLockFree = async () => assert.fail("must not interrupt a finished warm-up");
+    assert.deepEqual(await waitWarmup(rig), { warmed: false, discoveryObserved: null, freshProof: null }, status);
+    assert.equal(rig.adapter.unresolvedWarmups.size, 0);
+  }
 });

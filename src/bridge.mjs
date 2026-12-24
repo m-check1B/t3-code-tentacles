@@ -1359,8 +1359,9 @@ const DOCTOR_STATUS_VALUES = new Set(["absent", "configured", "disabled", "error
 // KRA-10869: an old effort-suffixed Antigravity id maps to its base id plus thought_level,
 // only on evidence: T3's live model list for that lab is non-empty, no longer has the
 // old id, does have the base id, and (when T3 describes that model's thought_level)
-// offers that level. Anything less keeps the id as given.
-export async function liveModelSelection(client, selection) {
+// offers that level. Anything less keeps the id as given. `alsoOffers` names further levels
+// the base model must offer (KRA-12101: the warm-up runs the mapped model at another level).
+export async function liveModelSelection(client, selection, { alsoOffers = [] } = {}) {
   const alias = baseLabId(selection.instanceId) === "antigravity" ? antigravityModelAlias(selection.model) : null;
   if (!alias) return selection;
   // B3 P3-2 on #117: a level that disagrees with the old id refuses, mapped or not.
@@ -1376,7 +1377,7 @@ export async function liveModelSelection(client, selection) {
   const target = provider.models.find((entry) => modelSlug(entry) === alias.model);
   const descriptors = target?.capabilities?.optionDescriptors;
   const level = Array.isArray(descriptors) ? descriptors.find((entry) => entry?.id === "thought_level") : undefined;
-  if (!level || !Array.isArray(level.options) || !alias.options.every((wanted) => level.options.some((choice) => choice?.id === wanted.value))) return selection;
+  if (!level || !Array.isArray(level.options) || ![...alias.options.map((wanted) => wanted.value), ...alsoOffers].every((wanted) => level.options.some((choice) => choice?.id === wanted))) return selection;
   const options = [...(selection.options ?? [])];
   for (const required of alias.options) {
     if (!options.some((entry) => entry.id === required.id)) options.push({ ...required });
