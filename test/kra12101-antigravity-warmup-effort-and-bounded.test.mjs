@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { ANTIGRAVITY_WARMUP_PROMPT } from "../src/antigravity.mjs";
+import { createAntigravityMcpProxy } from "../src/antigravity-mcp-proxy.mjs";
+import { continueThread } from "../src/bridge.mjs";
+import { ensureLocalTalkWorkspace } from "../src/local-talk-workspace.mjs";
+import { antigravityWarmupSelection, resolveModelSelection } from "../src/model-selection.mjs";
+import { LoopbackRuntimeAdapter } from "../src/outbound-pairer.mjs";
+import { T3Client } from "../src/t3-client.mjs";
+
+const THREAD_ID = "12101000-1111-4111-8111-111111111111";
+const PROJECT_ID = "proj-kra12101";
+const ORIGIN = "https://jack.example.test";
+const SCOPE = Object.freeze({
+  businessId: "11111111-1111-4111-8111-111111111111",
+  seatId: "22222222-2222-4222-8222-222222222222",
+  agentId: "33333333-3333-4333-8333-333333333333",
+});
+const MODEL = "gemini-4-neon";
+const LEGACY_ALIAS = "gemini-4-argon-high";
+const FULL_PATH = `/api/orchestration/threads/${THREAD_ID}`;
+const DISCOVERY_REFUSAL = "Antigravity Jack tools were not discovered during warm-up; try again";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const json = (body, headers = {}) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json", ...headers } });
+const html = () => new Response("<!doctype html><html></html>", { status: 200, headers: { "content-type": "text/html" } });
+const optionValue = (selection, id) => selection?.options?.find((entry) => entry.id === id)?.value;
+const selectionFields = (params) => Object.fromEntries(
+  ["model", "options", "budget"].filter((key) => Object.hasOwn(params, key)).map((key) => [key, params[key]]),
+);
+
+/**
+ * A real T3Client, bridge continueThread and MCP proxy over a synthetic native-V2 T3.
+ * `onWarmup({ index, complete, listTools })` scripts each READY turn: when its run
+ * completes and when the lab finishes remote tools/list.
+ */
+async function makeRig(t, {
+  onWarmup = ({ complete, listTools }) => { complete(); void listTools(); },
+  boundedClient = true,
+  shellFails = () => false,
+  ...adapterOptions
+} = {}) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kra12101-")));
+  fs.chmodSync(home, 0o700);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // The proxy's discovery timer is unref'd; the real pairer's socket keeps the process alive.
+  const keepAlive = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(keepAlive));
+  const seatDigest = createHash("sha256").update(`${SCOPE.businessId}:${SCOPE.seatId}`).digest("hex");
+  const workspace = path.join(home, ".jack-local-scratch", "seats", seatDigest, "agents", SCOPE.agentId);
+  ensureLocalTalkWorkspace(workspace, { home });
+
+  const reads = { full: 0, bounded: [] };
+  const dispatches = [];
+  const params = [];
+  const pending = [];
+  const state = { providerStatus: "closed", warmups: 0 };
+  const runs = [{ id: "run-prev", ordinal: 1, status: "completed", providerInstanceId: "antigravity", userMessageId: "m-prev-user" }];
+  const messages = [
+    { id: "m-prev-user", role: "user", runId: "run-prev", text: "Earlier question" },
+    { id: "m-prev-asst", role: "assistant", runId: "run-prev", text: "Earlier answer", streaming: false },
+  ];
+  const retainedSelection = { instanceId: "antigravity", model: MODEL, options: [{ id: "thought_level", value: "high" }] };
+  const activeRun = () => runs.find((run) => run.status === "running") ?? null;
+  const thread = () => ({
+    id: THREAD_ID, projectId: PROJECT_ID, title: "Bot Talk", worktreePath: workspace,
+    runtimeMode: "full-access", interactionMode: "default", modelSelection: retainedSelection,
+  });
+  const detail = () => json({
+    snapshotSequence: 100,
+    projection: {
+      thread: thread(), runs, messages, turnItems: [], runtimeRequests: [],
+      providerThreads: [{ id: "pt-1", providerInstanceId: "antigravity", providerSessionId: "ps-1", status: "idle", pendingBackgroundTasks: [] }],
+      providerSessions: [{ id: "ps-1", providerInstanceId: "antigravity", status: state.providerStatus }],
+    },
+  });
+
+  const client = new T3Client({
+    orchestrationProtocol: 2,
+    token: "synthetic",
+    fetchImpl: async (url) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === "/api/orchestration/turn-result") return html();
+      if (pathname === "/api/orchestration/shell") {
+        if (shellFails(state)) return new Response("", { status: 503 });
+        return json({
+          schemaVersion: 2,
+          snapshotSequence: 1,
+          projects: [{ id: PROJECT_ID, workspaceRoot: workspace }],
+          threads: [{
+            ...thread(), providerInstanceId: "antigravity",
+            status: activeRun() ? "running" : "completed", activeRunId: activeRun()?.id ?? null,
+            updatedAt: "2026-12-24T08:00:00.000Z",
+          }],
+        });
+      }
+      if (pathname === `${FULL_PATH}/bounded`) {
+        reads.bounded.push(Number(searchParams.get("maxUserTurns")));
+        return detail();
+      }
+      if (pathname === FULL_PATH) {
+        reads.full += 1;
+        return detail();
+      }
+      return new Response("", { status: 404 });
+    },
+  });
+  if (!boundedClient) client.threadDetailBounded = undefined;
+
+  const proxy = createAntigravityMcpProxy({
+    fetchImpl: async (_url, init) => {
+      const message = JSON.parse(init.body);
+      if (message.method === "notifications/initialized") return new Response(null, { status: 204, headers: { "Mcp-Session-Id": "up-1" } });
+      return json({
+        jsonrpc: "2.0", id: message.id,
+        result: message.method === "tools/list" ? { tools: [{ name: "talk_post" }] } : { protocolVersion: "2025-03-26" },
+      }, { "Mcp-Session-Id": "up-1" });
+    },
+  });
+  await proxy.ensureStarted();
+  // The lab's own MCP client: initialize -> notifications/initialized -> (optionally) tools/list.
+  const mcp = async ({ list = true } = {}) => {
+    const entry = proxy.entryFor(workspace, "jack");
+    if (!entry) return;
+    const post = (body, sid) => fetch(entry.serverUrl, {
+      method: "POST",
+      headers: { Authorization: entry.headers.Authorization, "Content-Type": "application/json", ...(sid ? { "Mcp-Session-Id": sid } : {}) },
+      body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+    });
+    const init = await post({ id: 1, method: "initialize", params: {} });
+    const sid = init.headers.get("mcp-session-id");
+    await post({ method: "notifications/initialized" }, sid);
+    if (list) await post({ id: 2, method: "tools/list", params: {} }, sid);
+  };
+  const later = (ms, fn) => pending.push(sleep(ms).then(fn));
+
+  client.rpc = async (method, payload, { beforeSend } = {}) => {
+    if (beforeSend) await beforeSend();
+    if (method === "server.getConfig") {
+      return {
+        environment: { orchestrationProtocolVersion: 2, capabilities: { freshContext: true } },
+        providers: [{ instanceId: "antigravity", enabled: true, installed: true, models: [{ slug: MODEL }, { slug: LEGACY_ALIAS }] }],
+      };
+    }
+    dispatches.push({ ...payload, toolsListed: proxy.hasObservedToolsList(workspace, { serverName: "jack", minGeneration: proxy.generationFor(workspace) }) });
+    if (payload.type === "thread.stop") state.providerStatus = "closed";
+    if (payload.type === "message.dispatch") {
+      state.providerStatus = "ready";
+      const run = {
+        id: `run-${runs.length + 1}`, ordinal: runs.length + 1, userMessageId: payload.messageId,
+        status: "running", providerInstanceId: "antigravity", modelSelection: payload.modelSelection,
+        ...(payload.freshContext === true ? { freshContext: true } : {}),
+      };
+      runs.push(run);
+      messages.push({ id: payload.messageId, role: "user", runId: run.id, text: payload.text });
+      const complete = () => {
+        run.status = "completed";
+        messages.push({ id: `asst-${run.id}`, role: "assistant", runId: run.id, text: "READY", streaming: false });
+      };
+      if (payload.text === ANTIGRAVITY_WARMUP_PROMPT) {
+        onWarmup({ index: state.warmups++, complete, listTools: mcp, later });
+      } else complete();
+    }
+    return { sequence: dispatches.length };
+  };
+
+  const capture = (op, impl) => async (c, input, hooks) => {
+    params.push({ op, ...input });
+    return impl(c, input, hooks);
+  };
+  const adapter = new LoopbackRuntimeAdapter({
+    client,
+    workspaceHome: home,
+    antigravityProxy: proxy,
+    antigravityWarmupTimeoutMs: 2_000,
+    antigravityWarmupPollMs: 5,
+    antigravityDiscoveryWaitMs: 1_000,
+    antigravityToolsSettleMs: 0,
+    prepareTalkWorkspaceImpl: (value) => ensureLocalTalkWorkspace(value, { home }),
+    continueImpl: capture("continue", continueThread),
+    // Same thread, same dispatch path: originate's own project/thread creation is not under test.
+    originateImpl: capture("originate", async (c, input) => ({
+      ...(await continueThread(c, {
+        threadId: THREAD_ID, message: input.message, instanceId: input.instanceId, model: input.model,
+        options: input.options, budget: input.budget, runtimeMode: input.runtimeMode,
+      })),
+      projectCreated: false,
+    })),
+    ...adapterOptions,
+  });
+  adapter.jackOrigin = ORIGIN;
+  t.after(async () => { await Promise.allSettled(pending); await adapter.close(); });
+
+  const connectors = () => ({
+    mcpServers: [{ name: "jack", type: "http", url: `${ORIGIN}/mcp`, headers: [{ name: "Authorization", value: "Bearer synthetic-turn-token" }] }],
+    mcpScope: SCOPE,
+    mcpExpiresAt: Date.now() + 60_000,
+  });
+  const turn = (extra) => ({
+    threadId: THREAD_ID, message: "Real question", messageId: "m-real", turnCommandId: "c-real",
+    runtimeMode: "full-access", ...connectors(), ...extra,
+  });
+  const originateInput = (extra) => ({
+    workspace, title: "Bot Talk", message: "Real question", instanceId: "antigravity",
+    runtimeMode: "full-access", ...connectors(), ...extra,
+  });
+  const starts = () => dispatches.filter((entry) => entry.type === "message.dispatch");
+  return { adapter, client, proxy, workspace, home, reads, dispatches, params, runs, messages, state, starts, turn, originateInput };
+}
+
+const CALLER = Object.freeze({
+  model: MODEL,
+  budget: "high",
+  options: [{ id: "thought_level", value: "high" }, { id: "mode", value: "agent" }],
+});
+// Attempt 0 answers READY but never lists tools, so the one bounded recovery warm-up runs.
+const recoverOnSecond = ({ index, complete, listTools }) => { complete(); if (index > 0) void listTools(); };
+
+function assertEffort(rig, { warmups }) {
+  const starts = rig.starts();
+  assert.deepEqual(starts.map((entry) => entry.text), [...Array(warmups).fill(ANTIGRAVITY_WARMUP_PROMPT), "Real question"]);
+  for (const warmup of starts.slice(0, -1)) {
+    assert.equal(warmup.modelSelection.model, MODEL);
+    assert.equal(optionValue(warmup.modelSelection, "thought_level"), "low", "warm-up must run at low effort");
+    assert.equal(optionValue(warmup.modelSelection, "mode"), "agent", "warm-up must keep unrelated options");
+  }
+  const real = starts.at(-1);
+  assert.equal(optionValue(real.modelSelection, "thought_level"), "high", "real turn must restore the caller's effort");
+  assert.equal(optionValue(real.modelSelection, "mode"), "agent");
+  assert.equal(real.toolsListed, true, "real turn must follow tools/list");
+  assert.deepEqual(selectionFields(rig.params.findLast((entry) => entry.message === "Real question")), CALLER);
+}
+
+test("KRA-12101: antigravityWarmupSelection pins low, keeps other options, and returns null when no override is safe", () => {
+  const options = [{ id: "thought_level", value: "high" }, { id: "mode", value: "agent" }];
+  const pick = (extra) => antigravityWarmupSelection({ instanceId: "antigravity", model: MODEL, ...extra });
+  assert.deepEqual(pick({}), { budget: "low" });
+  assert.deepEqual(pick({ budget: "high" }), { budget: "low" });
+  assert.deepEqual(pick({ options: [options[0]] }), { budget: "low" });
+  assert.deepEqual(pick({ options, budget: "medium" }), { options: [options[1]], budget: "low" });
+  assert.deepEqual(pick({ options: [{ id: " thought_level ", value: "high" }] }), { budget: "low" });
+  assert.equal(options.length, 2, "caller options must not be mutated");
+  assert.deepEqual(resolveModelSelection({ instanceId: "antigravity", model: MODEL, ...pick({ options }) }).options,
+    [{ id: "mode", value: "agent" }, { id: "thought_level", value: "low" }]);
+
+  for (const model of [undefined, null, "", "  ", 7]) assert.equal(pick({ model, budget: "high" }), null);
+  for (const model of [LEGACY_ALIAS, ` ${LEGACY_ALIAS} `]) assert.equal(pick({ model, budget: "high" }), null);
+  for (const instanceId of ["codex", "claudeAgent", "cursor"]) {
+    assert.equal(antigravityWarmupSelection({ instanceId, model: "some-model", budget: "high" }), null);
+  }
+  // Stripping the caller's level must not hide one the effort policy refuses.
+  assert.throws(() => pick({ options: [{ id: "thought_level", value: "xhigh" }] }), /above high is Founder-manual only/);
+  assert.throws(() => pick({ budget: "xhigh" }), /budget must be one of/);
+});
+
+test("KRA-12101: continue() primary warm-up runs at low effort, real turn at the caller's, with zero unbounded thread reads", async (t) => {
+  const rig = await makeRig(t);
+  assert.equal(new LoopbackRuntimeAdapter({ client: rig.client, workspaceHome: rig.home, antigravityProxy: rig.proxy }).antigravityWarmupTimeoutMs, 24_000);
+  await rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER }));
+  assertEffort(rig, { warmups: 1 });
+  assert.equal(rig.reads.full, 0, "no unbounded GET /threads/:id on the cold check, warm-up poll or dispatch");
+  assert.ok(rig.reads.bounded.filter((turns) => turns === 4).length >= 2, `cold check + warm-up result use maxUserTurns=4: ${rig.reads.bounded}`);
+  assert.ok(rig.reads.bounded.every((turns) => turns >= 1 && turns <= 10));
+});
+
+test("KRA-12101: continue() recovery warm-up also runs at low effort", async (t) => {
+  const rig = await makeRig(t, { onWarmup: recoverOnSecond, antigravityDiscoveryWaitMs: 250 });
+  await rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER }));
+  assertEffort(rig, { warmups: 2 });
+});
+
+test("KRA-12101: originate primary and recovery warm-ups run at low effort, real turn at the caller's", async (t) => {
+  for (const [warmups, onWarmup] of [[1, undefined], [2, recoverOnSecond]]) {
+    const rig = await makeRig(t, { ...(onWarmup ? { onWarmup } : {}), antigravityDiscoveryWaitMs: 250 });
+    await rig.adapter.originate(rig.originateInput(CALLER));
+    assertEffort(rig, { warmups });
+    assert.equal(rig.params[0].op, "originate");
+    assert.deepEqual(selectionFields(rig.params[0]), { model: MODEL, options: [CALLER.options[1]], budget: "low" });
+  }
+});
+
+test("KRA-12101: originate refuses an effort above high before the low-effort warm-up reaches T3", async (t) => {
+  const rig = await makeRig(t);
+  await assert.rejects(
+    rig.adapter.originate(rig.originateInput({ model: MODEL, options: [{ id: "thought_level", value: "xhigh" }] })),
+    /above high is Founder-manual only/,
+  );
+  assert.deepEqual(rig.dispatches, []);
+});
+
+test("KRA-12101: a legacy effort-suffixed alias keeps the caller's selection on every warm-up", async (t) => {
+  const caller = { model: LEGACY_ALIAS, budget: "high", options: [{ id: "mode", value: "agent" }] };
+  for (const op of ["continue", "originate"]) {
+    const rig = await makeRig(t, { onWarmup: recoverOnSecond, antigravityDiscoveryWaitMs: 250 });
+    await (op === "continue"
+      ? rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...caller }))
+      : rig.adapter.originate(rig.originateInput(caller)));
+    assert.equal(rig.starts().length, 3, `${op}: primary, recovery and real turn`);
+    assert.deepEqual(rig.params.filter((entry) => entry.message === ANTIGRAVITY_WARMUP_PROMPT).map(selectionFields), [caller, caller], op);
+    for (const start of rig.starts()) assert.equal(optionValue(start.modelSelection, "thought_level"), undefined, op);
+  }
+});
+
+test("KRA-12101: an omitted-selection continue leaves T3's retained selection alone", async (t) => {
+  const rig = await makeRig(t);
+  const plain = Object.fromEntries(Object.entries(rig.turn({})).filter(([key]) => !key.startsWith("mcp")));
+  await rig.adapter.continue(plain);
+  assert.deepEqual(rig.starts().map((entry) => entry.text), ["Real question"], "no Jack tools, so no warm-up");
+  assert.equal(Object.hasOwn(rig.starts()[0], "modelSelection"), false);
+  // With Jack tools both an omitted and a partial selection are refused before T3, so no
+  // warm-up can run whose effort the real turn would not restore.
+  for (const partial of [{}, { instanceId: "antigravity" }]) {
+    assert.throws(() => rig.adapter.continue(rig.turn(partial)));
+  }
+  assert.equal(rig.starts().length, 1);
+});
+
+test("KRA-12101: cross-restart busy replay check and queued-run check use bounded reads", async (t) => {
+  const rig = await makeRig(t);
+  rig.runs.push({ id: "run-live", ordinal: 2, status: "running", providerInstanceId: "antigravity", userMessageId: "m-real" });
+  rig.runs.push({ id: "run-queued", ordinal: 3, status: "queued", providerInstanceId: "antigravity", userMessageId: "m-queued" });
+  rig.messages.push({ id: "m-real", role: "user", runId: "run-live", text: "Real question" });
+  const fresh = { instanceId: "antigravity", model: MODEL, budget: "high", freshProviderContext: true };
+
+  const replay = await rig.adapter.continue(rig.turn(fresh));
+  assert.equal(replay.messageId, "m-real");
+  assert.deepEqual(rig.reads, { full: 0, bounded: [10] });
+  await assert.rejects(rig.adapter.continue(rig.turn({ ...fresh, messageId: "m-other", turnCommandId: "c-other" })), /already has an active turn/);
+  assert.deepEqual(rig.starts(), []);
+
+  rig.reads.bounded.length = 0;
+  assert.equal(await rig.adapter.isQueuedRunOnThread(THREAD_ID, "run-queued"), true);
+  assert.equal(await rig.adapter.isQueuedRunOnThread(THREAD_ID, "run-live"), false);
+  assert.deepEqual(rig.reads, { full: 0, bounded: [4, 4] });
+});
+
+test("KRA-12101: the idle wait stays bounded when the shell probe fails", async (t) => {
+  // The run result settles while its session still reports active, and /shell is down.
+  const rig = await makeRig(t, { shellFails: (state) => state.warmups > 0 });
+  rig.state.warmups = 1;
+  rig.runs.push({ id: "run-warm", ordinal: 2, status: "completed", providerInstanceId: "antigravity", userMessageId: "m-warm" });
+  rig.messages.push({ id: "m-warm", role: "user", runId: "run-warm", text: ANTIGRAVITY_WARMUP_PROMPT });
+  rig.messages.push({ id: "a-warm", role: "assistant", runId: "run-warm", text: "READY", streaming: false });
+  const other = { id: "run-other", ordinal: 3, status: "running", providerInstanceId: "antigravity", userMessageId: "m-other" };
+  rig.runs.push(other);
+  setTimeout(() => { other.status = "completed"; }, 40);
+  const outcome = await rig.adapter.waitForAntigravityWarmup({ threadId: THREAD_ID, messageId: "m-warm", turnCommandId: "c-warm" });
+  assert.equal(outcome.warmed, true);
+  assert.equal(rig.reads.full, 0);
+  assert.ok(rig.reads.bounded.length >= 2 && rig.reads.bounded.every((turns) => turns === 4));
+});
+
+test("KRA-12101: clients without threadDetailBounded, and V1 clients, keep the full-read fallback", async (t) => {
+  const older = await makeRig(t, { boundedClient: false });
+  await older.adapter.continue(older.turn({ instanceId: "antigravity", ...CALLER }));
+  assertEffort(older, { warmups: 1 });
+  assert.equal(older.reads.bounded.length, 0);
+  assert.ok(older.reads.full >= 2);
+  assert.equal(await older.adapter.isQueuedRunOnThread(THREAD_ID, "run-prev"), false);
+
+  let threadReads = 0;
+  const v1 = new LoopbackRuntimeAdapter({
+    client: { thread: async (id) => { threadReads += 1; return { thread: { id, worktreePath: older.workspace, messages: [] } }; } },
+    workspaceHome: older.home,
+    antigravityProxy: older.proxy,
+  });
+  const scoped = await v1.readScopedThread(THREAD_ID, { wantNativeV2Detail: true, bounded: true, maxUserTurns: 4 });
+  assert.equal(scoped.workspace, older.workspace);
+  assert.equal(scoped.rawDetail, null);
+  assert.equal(threadReads, 1);
+});
+
+test("KRA-12101: a warm-up that completes after the last poll is rescued by the final check, with a discovery grace over 1500 ms", async (t) => {
+  const rig = await makeRig(t, {
+    antigravityWarmupTimeoutMs: 100,
+    antigravityWarmupPollMs: 1_000, // one poll at the start, then a sleep to the deadline
+    antigravityDiscoveryWaitMs: 2_500,
+    onWarmup: ({ complete, listTools, later }) => { later(50, complete); later(1_900, listTools); },
+  });
+  let interrupts = 0;
+  rig.adapter.interrupter.interruptLockFree = async () => { interrupts += 1; return null; };
+  const startedAt = Date.now();
+  await rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER }));
+  assert.ok(Date.now() - startedAt > 1_600, "tools/list must land after the old 1500 ms grace");
+  assertEffort(rig, { warmups: 1 });
+  assert.equal(interrupts, 0, "a completed warm-up must not be interrupted");
+  assert.equal(rig.reads.full, 0);
+});
+
+test("KRA-12101: a warm-up that completes while being interrupted gets the same grace window", async (t) => {
+  let completeWarmup;
+  const rig = await makeRig(t, {
+    antigravityWarmupTimeoutMs: 60,
+    antigravityDiscoveryWaitMs: 2_500,
+    onWarmup: ({ complete, listTools, later }) => { completeWarmup = complete; later(1_900, listTools); },
+  });
+  let interrupts = 0;
+  rig.adapter.interrupter.interruptLockFree = async () => {
+    interrupts += 1;
+    completeWarmup();
+    return { status: "already_terminal", outcome: "succeeded" };
+  };
+  await rig.adapter.continue(rig.turn({ instanceId: "antigravity", ...CALLER }));
+  assertEffort(rig, { warmups: 1 });
+  assert.equal(interrupts, 1);
+});
+
+test("KRA-12101: the final check still enforces the tools/list gate and the fresh receipt", async (t) => {
+  // READY arrives late and MCP only initializes: one recovery, then fail closed.
+  const late = {
+    antigravityWarmupTimeoutMs: 60,
+    antigravityWarmupPollMs: 1_000,
+    antigravityDiscoveryWaitMs: 120,
+  };
+  const gated = await makeRig(t, { ...late, onWarmup: ({ complete, listTools, later }) => { later(20, complete); void listTools({ list: false }); } });
+  await assert.rejects(gated.adapter.continue(gated.turn({ instanceId: "antigravity", ...CALLER })), { message: DISCOVERY_REFUSAL });
+  assert.deepEqual(gated.starts().map((entry) => entry.text), [ANTIGRAVITY_WARMUP_PROMPT, ANTIGRAVITY_WARMUP_PROMPT]);
+
+  // A late success without T3's fresh-context receipt is refused even though tools were listed.
+  const rig = await makeRig(t, late);
+  const run = { id: "run-warm", ordinal: 2, status: "running", providerInstanceId: "antigravity", userMessageId: "m-warm" };
+  rig.runs.push(run);
+  rig.messages.push({ id: "m-warm", role: "user", runId: "run-warm", text: ANTIGRAVITY_WARMUP_PROMPT });
+  rig.messages.push({ id: "a-warm", role: "assistant", runId: "run-warm", text: "READY", streaming: false });
+  const wait = () => {
+    run.status = "running";
+    setTimeout(() => { run.status = "completed"; }, 20);
+    return rig.adapter.waitForAntigravityWarmup({ threadId: THREAD_ID, messageId: "m-warm", turnCommandId: "c-warm" }, { requireFreshReceipt: true });
+  };
+  await assert.rejects(wait(), /did not establish fresh provider context/);
+  run.freshContext = true;
+  assert.equal((await wait()).freshProof.warmupTurnId, "run-warm");
+});

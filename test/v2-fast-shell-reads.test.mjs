@@ -569,7 +569,7 @@ test("LoopbackRuntimeAdapter.continue on native V2 makes 0 full thread downloads
   }
 });
 
-test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread download (after shell turns idle) and subsequent turns make 0", async (t) => {
+test("Antigravity freshProviderContext warm-up on V2 makes 0 full thread downloads (one bounded read after shell turns idle) and subsequent turns make 0", async (t) => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tentacles-v41-ag-")));
   const ws = path.join(home, ".jack-local-scratch", "seats", SEAT_DIGEST, "agents", SCOPE.agentId);
   fs.mkdirSync(ws, { recursive: true });
@@ -577,6 +577,7 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
 
   let fullThreadCalls = 0;
   let shellCalls = 0;
+  let warmupBoundedCalls = 0;
   let warmupRun = null;
   let warmupShellPolls = 0;
   let providerStatus = "not_loaded";
@@ -640,6 +641,7 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
         });
       }
       if (pathname === `/api/orchestration/threads/${THREAD_ID}/bounded`) {
+        if (warmupRun) warmupBoundedCalls += 1;
         return makeProjectionPayload();
       }
       if (pathname === `/api/orchestration/threads/${THREAD_ID}`) {
@@ -757,7 +759,7 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
 
   // 1. Fresh Antigravity turn with Jack MCP connectors:
   //    requireThreadInScope (shell), warmup dispatch (shell), warmup polling (shell),
-  //    EXACTLY 1 full thread read once idle for fresh receipt proof, real dispatch (shell).
+  //    one bounded read once idle for fresh receipt proof (KRA-12101), real dispatch (shell).
   const first = await adapter.continue({
     threadId: THREAD_ID,
     message: "Real fresh turn",
@@ -770,7 +772,8 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
     ...connectorPayload,
   });
   assert.equal(first.messageId, "msg-ag-fresh-1");
-  assert.equal(fullThreadCalls, 1, "fresh Antigravity warmup must do at most 1 full thread read (only after shell turns idle)");
+  assert.equal(fullThreadCalls, 0, "fresh Antigravity warmup must not download the full thread");
+  assert.equal(warmupBoundedCalls, 1, "fresh receipt proof takes one bounded read, only after shell turns idle");
   assert.equal(runs.length, 2, "warmup run + real run");
   assert.equal(adapter.warmAntigravityThreads.has(THREAD_ID), true);
 
@@ -786,6 +789,6 @@ test("Antigravity freshProviderContext warm-up on V2 makes at most 1 full thread
     ...connectorPayload,
   });
   assert.equal(second.messageId, "msg-ag-follow-2");
-  assert.equal(fullThreadCalls, 1, "warm Antigravity follow-up turn must make 0 additional full thread downloads");
+  assert.equal(fullThreadCalls, 0, "warm Antigravity follow-up turn must make 0 additional full thread downloads");
   assert.equal(runs.length, 3, "no second warmup turn on already-warmed thread");
 });
