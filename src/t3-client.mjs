@@ -7,6 +7,7 @@ import { archivedShellToV1, classifySteerRejectionExit, isUnknownTagError, isUnk
 export const TURN_RESULT_PATH = "/api/orchestration/turn-result";
 const MAX_FRESH_PROVIDERS = 32;
 const DEFAULT_SHELL_CACHE_TTL_MS = 1_500;
+const DEFAULT_REAUTH_COOLDOWN_MS = 30_000;
 const MAX_PENDING_TURN_IDENTITIES = 256;
 
 const isPlainRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -116,8 +117,10 @@ export class T3Client {
     responseMaxBytes = resolveDefaultResponseMaxBytes(),
     // 1 | 2 pins the T3 orchestration protocol; auto reads the environment descriptor.
     orchestrationProtocol = process.env.T3_ORCHESTRATION_PROTOCOL || "auto",
-    // Optional 401 recovery hook (t3-auth.mjs createAutoReauth); runs at most once per client.
+    // Optional 401 recovery hook (t3-auth.mjs createAutoReauth); one run at a time, and none
+    // within reauthCooldownMs of a failure.
     reauth = null,
+    reauthCooldownMs = DEFAULT_REAUTH_COOLDOWN_MS,
     // Short-TTL single-flight cache for lightweight /api/orchestration/shell reads.
     shellCacheTtlMs = DEFAULT_SHELL_CACHE_TTL_MS,
     now = Date.now,
@@ -132,7 +135,9 @@ export class T3Client {
     this.requestTimeoutMs = requestTimeoutMs;
     this.responseMaxBytes = responseMaxBytes;
     this.reauth = reauth;
+    this.reauthCooldownMs = reauthCooldownMs;
     this.reauthAttempt = null;
+    this.lastReauth = null;
     this.shellCacheTtlMs = Number.isFinite(shellCacheTtlMs) && shellCacheTtlMs >= 0 ? shellCacheTtlMs : DEFAULT_SHELL_CACHE_TTL_MS;
     this.now = typeof now === "function" ? now : Date.now;
     this.shellCache = null;
@@ -174,12 +179,21 @@ export class T3Client {
   }
 
   // retried: false, "rotated" (operator replaced the token file) or "reauth".
-  // Concurrent callers (first run and 401s alike) share one issuance; a failed attempt is never repeated.
+  // Concurrent callers (first run and 401s alike) share one issuance. A failed one answers for
+  // reauthCooldownMs; after that, and after a later expiry of an issued bearer, a new one runs.
   // cause: "first-run" (no bearer yet, nothing sent) or "401" (T3 rejected the bearer).
   runReauth(cause) {
-    this.reauthAttempt ??= Promise.resolve().then(() => this.reauth({ tokenFile: this.tokenFile, cause, accepts: token => this.accepts(token) }))
-      .then(result => ({ action: result?.action }), error => ({ action: error.action, reason: error.message }));
+    if (this.reauthAttempt) return this.reauthAttempt;
+    if (this.lastReauth?.reason && this.now() < this.lastReauth.retryAt) return Promise.resolve(this.lastReauth);
+    this.reauthAttempt = Promise.resolve().then(() => this.reauth({ tokenFile: this.tokenFile, cause, accepts: token => this.accepts(token) }))
+      .then(result => this.noteReauth(result?.action), error => this.noteReauth(error.action, error.message))
+      .finally(() => { this.reauthAttempt = null; });
     return this.reauthAttempt;
+  }
+
+  noteReauth(action, reason) {
+    this.lastReauth = { action, reason, retryAt: this.now() + this.reauthCooldownMs };
+    return this.lastReauth;
   }
 
   // KRA-10860: does the running T3 accept this bearer? Only a 401 is a rejection;
@@ -199,8 +213,11 @@ export class T3Client {
 
   async request(pathname, { method = "GET", body, signal } = {}, retried = false) {
     if (this.token === null && this.tokenFile) {
-      const { action, reason } = await this.runReauth("first-run");
-      try { if (!reason) this.token = readToken(this.tokenFile); } catch { /* fail closed below */ }
+      // The operator may have written the file since; read it before an issuance and before failing.
+      const adopt = () => { try { this.token = readToken(this.tokenFile); } catch { /* fail closed below */ } };
+      adopt();
+      const { action, reason } = this.token === null ? await this.runReauth("first-run") : {};
+      if (this.token === null) adopt();
       if (this.token === null) throw new T3AuthError({ method, pathname, action, reason: reason ?? "the issued bearer could not be read", missing: this.tokenFile });
     }
     const usedToken = this.token;
@@ -226,11 +243,13 @@ export class T3Client {
         return current && current !== usedToken;
       };
       if (!retried && this.tokenFile && rotated()) return this.request(pathname, { method, body, signal }, "rotated");
-      if (this.reauth && this.tokenFile && (!retried || this.reauthAttempt)) {
-        const { action, reason } = await this.runReauth("401");
+      if (this.reauth && this.tokenFile && (!retried || this.reauthAttempt || this.lastReauth)) {
+        // A retried request never issues again; it only reports the last attempt.
+        const { action, reason } = retried ? await this.reauthAttempt ?? this.lastReauth : await this.runReauth("401");
         // Safe to retry once even for dispatches: a 401 means T3 rejected the request before acting.
         if (!retried && !reason && rotated()) return this.request(pathname, { method, body, signal }, "reauth");
         const rejected = { rotated: "the replaced bearer in the token file was also rejected", reauth: "a newly issued session was also rejected" }[retried];
+        if (retried === "reauth") this.noteReauth(action, rejected);
         // After an operator rotation the replaced bearer is the latest news, even when the shared reauth failed.
         throw new T3AuthError({ method, pathname, action, reason: retried === "rotated" ? rejected : reason ?? rejected });
       }

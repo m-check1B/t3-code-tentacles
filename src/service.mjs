@@ -21,7 +21,11 @@ export const LEGACY_LAUNCH_AGENT_OWNER_VALUE = LAUNCH_AGENT_OWNER_VALUE;
 const MAX_LAUNCH_AGENT_BYTES = 64 * 1024;
 const MAX_RUNTIME_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_TOKEN_BYTES = 16_384;
-const SERVICE_SOURCE_FILES = ["cli.mjs", "bridge.mjs", "config.mjs", "service.mjs", "t3-client.mjs"];
+const SERVICE_ENTRY = "src/cli.mjs";
+const LOCAL_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g;
+// Twice this long a new service must keep one process: a module that cannot load exits at once,
+// and launchd and systemd both wait 10 s before the next start.
+const SERVICE_SETTLE_MS = 1500;
 const IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SYSTEMD_USER_DIR = path.join(".config", "systemd", "user");
 const SYSTEMD_DEFAULT_TARGET_WANTS = path.join(SYSTEMD_USER_DIR, "default.target.wants");
@@ -44,6 +48,7 @@ function defaultDeps(overrides = {}) {
     legacyStateFile: DEFAULT_BRIDGE_STATE_FILE,
     uid: typeof process.getuid === "function" ? process.getuid() : null,
     nodePath: process.execPath,
+    sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
     launchctl: {
       print: (target) => spawnSync("launchctl", ["print", target], { encoding: "utf8" }),
       bootout: (domain, plist) => execFileSync("launchctl", ["bootout", domain, plist], { stdio: "ignore" }),
@@ -219,10 +224,26 @@ function normalizeMaxMessages(value) {
   return maxMessages;
 }
 
-function sourceDigest(sourceDir, deps) {
+// Every file the service CLI needs, relative to the package root: package.json (the CLI reads its
+// version at import) and the closure of local imports from the CLI.
+function serviceSourceFiles(sourceRoot, deps) {
+  const files = new Set([SERVICE_ENTRY]);
+  for (const file of files) {
+    const source = path.join(sourceRoot, file);
+    assertPrivateRegularFile(source, deps, { maxBytes: MAX_RUNTIME_SOURCE_BYTES, owner: false });
+    for (const [, specifier] of deps.fs.readFileSync(source, "utf8").matchAll(LOCAL_IMPORT)) {
+      const imported = path.posix.join(path.posix.dirname(file), specifier);
+      if (!imported.startsWith("src/")) throw new Error(`Service source imports a file outside src: ${file} -> ${specifier}`);
+      files.add(imported);
+    }
+  }
+  return ["package.json", ...[...files].sort()];
+}
+
+function sourceDigest(sourceRoot, deps, files = serviceSourceFiles(sourceRoot, deps)) {
   const hash = crypto.createHash("sha256");
-  for (const name of SERVICE_SOURCE_FILES) {
-    const source = path.join(sourceDir, name);
+  for (const name of files) {
+    const source = path.join(sourceRoot, name);
     assertPrivateRegularFile(source, deps, { maxBytes: MAX_RUNTIME_SOURCE_BYTES, owner: false });
     hash.update(name).update("\0").update(deps.fs.readFileSync(source));
   }
@@ -258,7 +279,8 @@ export function createRuntimeSnapshot({ cliPath }, overrides = {}) {
   if (path.basename(sourceDir) !== "src" || path.basename(absoluteCli) !== "cli.mjs") {
     throw new Error("Service CLI path must point to src/cli.mjs");
   }
-  const digest = sourceDigest(sourceDir, deps);
+  const files = serviceSourceFiles(sourceRoot, deps);
+  const digest = sourceDigest(sourceRoot, deps, files);
   const version = packageVersion(sourceRoot, deps);
   const snapshotId = `v${version}-${digest.slice(0, 16)}`;
   const paths = servicePaths({ profile: "runtime", instance: "store" }, deps);
@@ -269,7 +291,7 @@ export function createRuntimeSnapshot({ cliPath }, overrides = {}) {
     assertPrivateDirectory(runtimePath, deps);
     assertPrivateDirectory(path.join(runtimePath, "src"), deps);
     assertPrivateRegularFile(runtimeCli, deps, { maxBytes: MAX_RUNTIME_SOURCE_BYTES });
-    if (sourceDigest(path.join(runtimePath, "src"), deps) !== digest) throw new Error(`Runtime snapshot digest mismatch: ${runtimePath}`);
+    if (sourceDigest(runtimePath, deps) !== digest) throw new Error(`Runtime snapshot digest mismatch: ${runtimePath}`);
     return { id: snapshotId, hash: digest, path: runtimePath, cliPath: runtimeCli, version };
   }
   ensurePrivateDirectory(runtimeRoot, deps);
@@ -277,17 +299,16 @@ export function createRuntimeSnapshot({ cliPath }, overrides = {}) {
   const staging = path.join(runtimeRoot, `.${snapshotId}.${process.pid}.${crypto.randomUUID()}.staging`);
   try {
     ensurePrivateDirectory(staging, deps);
-    const stagedSource = path.join(staging, "src");
-    ensurePrivateDirectory(stagedSource, deps);
-    for (const name of SERVICE_SOURCE_FILES) {
-      const from = path.join(sourceDir, name);
-      const to = path.join(stagedSource, name);
+    for (const name of files) {
+      const from = path.join(sourceRoot, name);
+      const to = path.join(staging, name);
+      ensurePrivateDirectory(path.dirname(to), deps);
       deps.fs.copyFileSync(from, to, deps.fs.constants.COPYFILE_EXCL);
       deps.fs.chmodSync(to, 0o500);
       assertPrivateRegularFile(to, deps, { maxBytes: MAX_RUNTIME_SOURCE_BYTES });
     }
-    atomicWrite(path.join(staging, "manifest.json"), JSON.stringify({ version, hash: digest, files: SERVICE_SOURCE_FILES }, null, 2) + "\n", 0o600, deps);
-    if (sourceDigest(stagedSource, deps) !== digest) throw new Error("Staged runtime snapshot verification failed");
+    atomicWrite(path.join(staging, "manifest.json"), JSON.stringify({ version, hash: digest, files }, null, 2) + "\n", 0o600, deps);
+    if (sourceDigest(staging, deps) !== digest) throw new Error("Staged runtime snapshot verification failed");
     deps.fs.renameSync(staging, runtimePath);
     deps.fs.chmodSync(runtimePath, 0o700);
   } catch (error) {
@@ -609,6 +630,17 @@ function removeSystemdEnableLink(linkPath, unitPath, deps) {
   if (assertSystemdEnableLinkOwned(linkPath, unitPath, deps)) deps.fs.unlinkSync(linkPath);
 }
 
+// "Loaded" also describes a service that crashes and restarts forever.
+function assertServiceStaysRunning(identity, deps) {
+  deps.sleep(SERVICE_SETTLE_MS);
+  const first = serviceStatus(identity, deps);
+  deps.sleep(SERVICE_SETTLE_MS);
+  const second = serviceStatus(identity, deps);
+  if (!first.running || !second.running || first.pid !== second.pid) {
+    throw new Error(`${second.label} was started but does not stay running (last exit code: ${second.lastExitCode ?? "unknown"})`);
+  }
+}
+
 export function installService(input, overrides = {}) {
   const deps = defaultDeps(overrides);
   if (deps.platform === "darwin") return installLaunchAgent(input, deps);
@@ -654,6 +686,7 @@ function installLaunchAgent(input, deps) {
     deps.launchctl.bootstrap(domain(deps), paths.plist);
     const verified = serviceStatus(config, deps);
     if (!verified.loaded) throw new Error(`launchctl did not load ${paths.label}`);
+    assertServiceStaysRunning(config, deps);
     atomicWrite(paths.config, JSON.stringify(effective, null, 2) + "\n", 0o600, deps);
     return serviceStatus(config, deps);
   } catch (error) {
@@ -719,6 +752,7 @@ function installSystemdUnit(input, deps) {
     deps.systemctl.start(unitName);
     const verified = systemdUnitStatus(config, deps);
     if (!verified.loaded) throw new Error(`systemd did not start ${unitName}`);
+    assertServiceStaysRunning(config, deps);
     atomicWrite(paths.config, JSON.stringify(effective, null, 2) + "\n", 0o600, deps);
     return systemdUnitStatus(config, deps);
   } catch (error) {
