@@ -225,6 +225,49 @@ function antigravityConfigMatches(workspace, servers, { antigravityProxy } = {})
   return true;
 }
 
+function claudeNeedsProxy(servers) {
+  return Array.isArray(servers) && servers.some((server) => Array.isArray(server?.headers) && server.headers.length > 0);
+}
+
+function claudeDirectConfigMatches(workspace, servers) {
+  const existing = readJson(path.join(workspace, MCP_FILE)).mcpServers;
+  const map = existing && typeof existing === "object" && !Array.isArray(existing) ? existing : {};
+  const existingNames = Object.keys(map).sort();
+  const incomingNames = servers.map(server => server.name).sort();
+  if (existingNames.length !== incomingNames.length) return false;
+  for (let i = 0; i < incomingNames.length; i += 1) {
+    const name = incomingNames[i];
+    if (existingNames[i] !== name) return false;
+    const server = servers.find(item => item.name === name);
+    const current = map[name];
+    if (!server || !exactKeys(current, ["type", "url"])) return false;
+    if (current.type !== "http" || current.url !== server.url) return false;
+  }
+  return true;
+}
+
+function claudeProxyConfigMatches(workspace, servers, { antigravityProxy } = {}) {
+  const existing = readJson(path.join(workspace, MCP_FILE)).mcpServers;
+  const map = existing && typeof existing === "object" && !Array.isArray(existing) ? existing : {};
+  const existingNames = Object.keys(map).sort();
+  const incomingNames = servers.map(server => server.name).sort();
+  if (existingNames.length !== incomingNames.length) return false;
+  if (incomingNames.length === 0) return true;
+  if (!antigravityProxy || !antigravityProxy.port || typeof antigravityProxy.entryFor !== "function") return false;
+  for (let i = 0; i < incomingNames.length; i += 1) {
+    const name = incomingNames[i];
+    if (existingNames[i] !== name) return false;
+    const current = map[name];
+    const expected = antigravityProxy.entryFor(workspace, name);
+    if (!expected) return false;
+    if (!exactKeys(current, ["type", "url", "headers"])) return false;
+    if (current.type !== "http" || current.url !== expected.serverUrl) return false;
+    if (!exactKeys(current.headers, ["Authorization"])) return false;
+    if (current.headers.Authorization !== expected.headers.Authorization) return false;
+  }
+  return true;
+}
+
 /** True when a live lab session would hold a stale list or token after this list is written. */
 export function connectorsNeedRestart(workspace, servers, { instanceId, antigravityProxy } = {}) {
   if (servers === undefined) return false;
@@ -233,6 +276,21 @@ export function connectorsNeedRestart(workspace, servers, { instanceId, antigrav
   // or migrating from a non-proxy entry require restarting antigravity acp.
   if (instanceId === "antigravity") {
     return !antigravityConfigMatches(workspace, servers, { antigravityProxy });
+  }
+  // Claude Code CLI also uses Streamable-HTTP MCP; routing authenticated servers through
+  // the same in-process loopback proxy rotates per-turn Jack bearer tokens in RAM with
+  // zero session restarts on follow-up turns (fixing t3.session_restart_timeout).
+  if (instanceId === "claudeAgent") {
+    if (claudeNeedsProxy(servers)) {
+      if (antigravityProxy?.port && typeof antigravityProxy.entryFor === "function") {
+        return !claudeProxyConfigMatches(workspace, servers, { antigravityProxy });
+      }
+      return true;
+    }
+    if (servers.length > 0) {
+      return !claudeDirectConfigMatches(workspace, servers);
+    }
+    return listedServers(workspace, instanceId) > 0;
   }
   // Tokens change every turn, so a non-empty list always needs a fresh session;
   // an empty list after an empty list changes nothing.
@@ -904,11 +962,25 @@ export function writeBotConnectors(workspace, prepared, servers, { instanceId = 
     ...(server.headers.length ? { headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])) } : {}),
   }]));
 
+  const usesClaudeProxy = activeProvider === "claudeAgent"
+    && claudeNeedsProxy(servers)
+    && Boolean(antigravityProxy && typeof antigravityProxy.setWorkspaceServers === "function" && antigravityProxy.port);
+  let claudeProxyMcpServers = null;
+  if (usesClaudeProxy) {
+    const entries = antigravityProxy.setWorkspaceServers(workspace, servers);
+    claudeProxyMcpServers = Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, {
+      type: "http",
+      url: entry.serverUrl,
+      headers: entry.headers,
+    }]));
+  }
+
   // P1-26: Write authenticated connector configs ONLY for the active selected provider.
   // Stale inactive provider files are cleared (never populated with raw upstream tokens).
   const mcpPath = path.join(workspace, MCP_FILE);
   if (writesMcpJson) {
-    writePrivate(mcpPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`);
+    const writtenMcpServers = claudeProxyMcpServers ?? mcpServers;
+    writePrivate(mcpPath, `${JSON.stringify({ mcpServers: writtenMcpServers }, null, 2)}\n`);
   } else if (isRegularOwnedFile(mcpPath)) {
     writePrivate(mcpPath, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
   }
@@ -973,7 +1045,7 @@ export function writeBotConnectors(workspace, prepared, servers, { instanceId = 
         if (isRegularOwnedFile(candidate)) unlinkSync(candidate);
       }
     } catch { /* best-effort cleanup */ }
-  } else {
+  } else if (!usesClaudeProxy) {
     antigravityProxy?.clearWorkspace?.(workspace);
   }
 

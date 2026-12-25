@@ -1663,7 +1663,8 @@ export class LoopbackRuntimeAdapter {
     const cursor = instanceId === "cursor" && botConnectorProviders().includes("cursor");
     const antigravity = instanceId === "antigravity" && botConnectorProviders().includes("antigravity");
     if (servers !== undefined && prepared === true) checkBotConnectorPaths(workspace, { opencode, cursor, antigravity });
-    if (antigravity && servers?.length > 0) await this.antigravityProxy.ensureStarted();
+    const claudeNeedsMcpProxy = instanceId === "claudeAgent" && Array.isArray(servers) && servers.some((server) => Array.isArray(server?.headers) && server.headers.length > 0);
+    if ((antigravity && servers?.length > 0) || claudeNeedsMcpProxy) await this.antigravityProxy.ensureStarted();
     if (restartIdleSession && connectorsNeedRestart(workspace, servers, { instanceId, antigravityProxy: this.antigravityProxy })) {
       const verdict = await restartIdleSession();
       // P1-22: If a structured verdict explicitly reports a refusal/non-stopped state, fail closed.
@@ -1809,6 +1810,9 @@ export class LoopbackRuntimeAdapter {
             instanceId: effectiveInstanceId,
             restartIdleSession: trackedRestart,
           });
+          if (effectiveInstanceId === "claudeAgent" && servers?.length > 0) {
+            activeProxyGeneration = this.antigravityProxy?.generationFor?.(workspace) ?? null;
+          }
           if (effectiveInstanceId !== "antigravity" || !servers?.length) {
             if (effectiveInstanceId !== "antigravity" || servers !== undefined) {
               this.clearAntigravityWarm(input.threadId);
@@ -2018,7 +2022,7 @@ export class LoopbackRuntimeAdapter {
         if (lowered) await this.restoreSelectionAfterWarmup(lowered);
         throw error;
       }
-      if (!isReplay && isRecord(res) && activeProxyGeneration !== null && effectiveInstanceId === "antigravity") {
+      if (!isReplay && isRecord(res) && activeProxyGeneration !== null && (effectiveInstanceId === "antigravity" || effectiveInstanceId === "claudeAgent")) {
         this.recordTurnGeneration(
           input.threadId,
           res.messageId ?? input.messageId,
