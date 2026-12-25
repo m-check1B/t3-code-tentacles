@@ -180,7 +180,7 @@ test("KRA-11829: a T3 that is running but silent is t3.unresponsive, kept apart 
   assert.ok(client.includes("new Error(`T3 RPC ${tag} timed out after ${timeoutMs}ms`)"));
 });
 
-test("KRA-11829: a connector restart waits up to 15 s for T3 to stop the session, not 5 s", async (t) => {
+test("KRA-11829 / v0.5.0-jack.52: a connector restart waits up to 28 s for T3 to stop the session", async (t) => {
   const { restartIdleSession } = await import("../src/bridge.mjs");
   t.mock.timers.enable({ apis: ["Date"], now: 0 });
   const threadId = "cccccccc-cccc-4ccc-8ccc-000000000001";
@@ -193,5 +193,5 @@ test("KRA-11829: a connector restart waits up to 15 s for T3 to stop the session
   };
   await assert.rejects(restartIdleSession(client, threadId, "cmd-1"), /^Error: Timed out waiting for T3 projection: restartable session in thread /);
   const waited = Date.now() - stoppedAt;
-  assert.ok(waited >= 15_000 && waited < 20_000, `waited ${waited}ms`);
+  assert.ok(waited >= 28_000 && waited < 33_000, `waited ${waited}ms`);
 });

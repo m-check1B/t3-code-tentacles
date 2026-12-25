@@ -38,7 +38,7 @@ export const LAB_DEFAULT_MODELS = Object.freeze({
   grok: process.env.T3_GROK_MODEL || "grok-4.6",
   codex: process.env.T3_CODEX_MODEL || "gpt-5.6-luna",
   "codex-app": process.env.T3_CODEX_APP_MODEL || process.env.T3_CODEX_MODEL || "gpt-5.6-luna",
-  claudeAgent: process.env.T3_CLAUDE_MODEL || "claude-sonnet-5",
+  claudeAgent: process.env.T3_CLAUDE_MODEL || "claude-opus-5-6",
   opencode: process.env.T3_OPENCODE_MODEL || "opencode/big-pickle",
 });
 

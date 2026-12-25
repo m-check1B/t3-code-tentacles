@@ -756,14 +756,16 @@ test("P1-26: authenticated connector files are written ONLY for the active provi
   assert.equal(agConfig.includes(secretAG), false, "upstream secret must stay RAM-only");
 
   // 2. Write Claude, then Codex, then OpenCode -> each writes ONLY its own file and clears the previous provider's file!
+  // Claude uses the loopback RAM proxy when started, so secretA never touches disk either.
   writeBotConnectors(workspace, true, [makeJack(secretA)], { instanceId: "claudeAgent", antigravityProxy: proxy });
-  assert.equal(fs.readFileSync(path.join(workspace, MCP_FILE), "utf8").includes(secretA), true);
+  assert.equal(fs.readFileSync(path.join(workspace, MCP_FILE), "utf8").includes(secretA), false, "Claude upstream token stays RAM-only via loopback proxy");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, MCP_FILE), "utf8")).mcpServers.jack.url, proxy.entryFor(workspace, "jack").serverUrl);
   assert.equal(fs.existsSync(path.join(workspace, CODEX_FILE)), false);
-  assert.equal(proxy.entryFor(workspace, "jack"), null, "switching to Claude revoked Antigravity RAM proxy");
 
   writeBotConnectors(workspace, true, [makeJack(secretB)], { instanceId: "codex", antigravityProxy: proxy });
   assert.equal(fs.readFileSync(path.join(workspace, CODEX_FILE), "utf8").includes(secretB), true);
   assert.equal(fs.readFileSync(path.join(workspace, MCP_FILE), "utf8").includes(secretA), false, "stale Claude .mcp.json cleared");
+  assert.equal(proxy.entryFor(workspace, "jack"), null, "switching to Codex revoked loopback RAM proxy");
   assert.equal(connectorsNeedRestart(workspace, [], { instanceId: "codex" }), true, "listedServers sees Codex servers for clear restart");
 
   writeBotConnectors(workspace, true, [makeJack(secretC)], { instanceId: "opencode", opencode: true, antigravityProxy: proxy });

@@ -823,9 +823,10 @@ export async function restartIdleSession(client, threadId, turnCommandId) {
     return { restarted: false, reason: "already_stopped" };
   }
   await client.dispatch(threadSessionStop({ threadId, commandId: `connectors:${turnCommandId}` }));
-  // 15 s, not 5 s: a slow but healthy T3 stop was refused as t3.session_restart_timeout.
+  // 28 s (raised from 15 s): slow-but-healthy T3 V2 provider session stops (Claude/Antigravity)
+  // took 18–25 s on live fleet hosts and tripped t3.session_restart_timeout prematurely.
   await waitForRestartableSession(client, threadId, {
-    timeoutMs: 15_000,
+    timeoutMs: 28_000,
     requireProviderStopped: isV2 || isV2Thread(thread),
   });
   return { restarted: true, reason: "stopped_live_session" };

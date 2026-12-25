@@ -91,15 +91,30 @@ test("a Bot's connectors are written into its own workspace and never reach T3",
   assert.deepEqual(stops, ["t1"]); // empty after empty changes nothing
 });
 
-test("a signed-in connector reaches the lab as Jack's proxy with the turn token, in a private file", async () => {
-  const { workspace, sent, adapter, read } = setup();
+test("a signed-in connector reaches the lab as Jack's proxy with the turn token, in a private file", async (t) => {
+  const { workspace, sent, stops, adapter, read } = setup();
+  t.after(() => adapter.close());
   const reply = await adapter.originate({ workspace, message: "hi", ...claude, ...connectors([learn, linear, jack]) });
-  assert.deepEqual(read(".mcp.json").mcpServers.linear, { type: "http", url: linear.url, headers: { Authorization: "Bearer synthetic-turn-token" } });
-  assert.deepEqual(read(".mcp.json").mcpServers.jack, { type: "http", url: jack.url, headers: { Authorization: "Bearer synthetic-turn-token" } });
+  const written = read(".mcp.json").mcpServers;
+  // Authenticated Claude connectors route via Tentacles' loopback HTTP proxy:
+  // raw upstream Jack bearer tokens stay strictly in RAM (never on disk) and follow-up
+  // turns rotate tokens without restarting the warm Claude session.
+  for (const name of ["linear", "jack"]) {
+    assert.equal(written[name].type, "http");
+    assert.equal(written[name].url, adapter.antigravityProxy.entryFor(workspace, name).serverUrl);
+    assert.deepEqual(written[name].headers, adapter.antigravityProxy.entryFor(workspace, name).headers);
+  }
   assert.equal(fs.statSync(path.join(workspace, ".mcp.json")).mode & 0o777, 0o600);
-  // The token is in that one file only: not in the reply, not in what T3 gets.
+  // The upstream token never reaches disk, the reply, or T3.
+  assert.equal(fs.readFileSync(path.join(workspace, ".mcp.json"), "utf8").includes("synthetic-turn-token"), false);
   assert.equal(JSON.stringify([reply, sent]).includes("synthetic-turn-token"), false);
+  // Follow-up turn with a rotated bearer token MUST NOT stop/restart the session.
+  const rotated = [{ name: "Authorization", value: "Bearer synthetic-turn-token-2" }];
+  await adapter.continue({ threadId: "t1", message: "next", ...claude, ...connectors([learn, { ...linear, headers: rotated }, { ...jack, headers: rotated }]) });
+  assert.deepEqual(stops, []);
   await adapter.continue({ threadId: "t1", message: "again", ...claude, ...connectors([]) });
+  assert.deepEqual(stops, ["t1"]);
+  assert.equal(adapter.antigravityProxy.entryFor(workspace, "jack"), null);
   assert.equal(fs.readFileSync(path.join(workspace, ".mcp.json"), "utf8").includes("synthetic-turn-token"), false);
   // No temporary file with the token is ever left next to it.
   assert.deepEqual(fs.readdirSync(workspace).filter(name => name.endsWith(".tmp")), []);
