@@ -429,8 +429,8 @@
       "modelCount": 0,
       "models": [],
       "modelsTruncated": false,
-      "defaultModel": null,
-      "defaultSource": null,
+      "defaultModel": "gemini-4-neon",
+      "defaultSource": "built-in",
       "defaultAvailable": false,
       "webTools": {
         "v": 1,

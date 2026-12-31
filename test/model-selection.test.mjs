@@ -98,6 +98,7 @@ test("each advertised lab has a kind and only Cursor omits a default model", () 
   assert.equal(defaultModelForLab("codex-app"), "gpt-5.6-luna");
   assert.equal(defaultModelForLab("claudeAgent"), "claude-sonnet-5");
   assert.equal(defaultModelForLab("opencode"), "opencode/big-pickle");
+  assert.equal(defaultModelForLab("antigravity"), "gemini-4-neon");
   assert.equal(defaultModelForLab("cursor"), null);
 });
 

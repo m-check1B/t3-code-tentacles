@@ -40,6 +40,7 @@ export const LAB_DEFAULT_MODELS = Object.freeze({
   "codex-app": process.env.T3_CODEX_APP_MODEL || process.env.T3_CODEX_MODEL || "gpt-5.6-luna",
   claudeAgent: process.env.T3_CLAUDE_MODEL || "claude-opus-5-6",
   opencode: process.env.T3_OPENCODE_MODEL || "opencode/big-pickle",
+  antigravity: process.env.T3_ANTIGRAVITY_MODEL || "gemini-4-neon",
 });
 
 // The environment variable that overrides each lab's default model above.
@@ -53,6 +54,7 @@ export const LAB_DEFAULT_MODEL_ENV = Object.freeze({
   "codex-app": "T3_CODEX_APP_MODEL",
   claudeAgent: "T3_CLAUDE_MODEL",
   opencode: "T3_OPENCODE_MODEL",
+  antigravity: "T3_ANTIGRAVITY_MODEL",
 });
 
 // codex-app falls back to the codex override when its own is unset.
