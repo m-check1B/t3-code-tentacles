@@ -41,9 +41,9 @@ test("signed-in antigravity is ready with the live default model", async () => {
   assert.equal(row.code, null);
   assert.equal(row.signedIn, true);
   assert.equal(row.defaultModel, "gemini-3.8-flash-high");
-  // KRA-9785: originate has no antigravity default, so the T3 default needs --model.
+  // KRA-9785: originate defaults to gemini-4-neon, so a different T3 default carries an action.
   assert.match(row.defaultSource, /^t3-/);
-  assert.equal(row.action, `T3 ${row.defaultSource === "t3-marked" ? "marks" : "declares"} gemini-3.8-flash-high as the antigravity default, but originate without --model has no default for it; pass --model gemini-3.8-flash-high`);
+  assert.equal(row.action, `T3 ${row.defaultSource === "t3-marked" ? "marks" : "declares"} gemini-3.8-flash-high as the antigravity default, but originate without --model picks gemini-4-neon; pass --model gemini-3.8-flash-high or make gemini-4-neon the T3 default`);
 });
 
 test("installed antigravity with unchecked sign-in stays not ready despite cached models", async () => {
@@ -123,18 +123,38 @@ test("authenticated lab still requires explicit ready, installed and a live mode
   assert.equal(row.ready, false);
 });
 
-test("Antigravity never invents a default model from a fixed fallback", async () => {
-  const c = client({ provider: { status: "ready", installed: true, auth: { status: "authenticated" } } });
-  const rpc = c.rpc;
-  c.rpc = async () => {
-    const config = await rpc();
+test("Antigravity uses built-in default when T3 omits isDefault and fails closed if unadvertised", async () => {
+  const advertised = client({ provider: { status: "ready", installed: true, auth: { status: "authenticated" } } });
+  const advertisedRpc = advertised.rpc;
+  advertised.rpc = async () => {
+    const config = await advertisedRpc();
+    config.providers[0].models = [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { slug: "gemini-helium", name: "Gemini Helium" },
+    ];
+    return config;
+  };
+  const readyRow = (await doctor(advertised, { fetchImpl })).labs.find((lab) => lab.instanceId === "antigravity");
+  assert.equal(readyRow.defaultModel, "gemini-4-neon");
+  assert.equal(readyRow.defaultSource, "built-in");
+  assert.equal(readyRow.defaultAvailable, true);
+  assert.equal(readyRow.ready, true);
+  assert.equal(readyRow.code, null);
+  assert.equal(readyRow.status, "ready");
+
+  // Unadvertised default still fails closed (never marks an absent model ready).
+  const missing = client({ provider: { status: "ready", installed: true, auth: { status: "authenticated" } } });
+  const missingRpc = missing.rpc;
+  missing.rpc = async () => {
+    const config = await missingRpc();
     config.providers[0].models = MODELS.map(({ isDefault, ...model }) => model);
     return config;
   };
-  const row = (await doctor(c, { fetchImpl })).labs.find((lab) => lab.instanceId === "antigravity");
-  assert.equal(row.defaultModel, null);
-  assert.equal(row.ready, false);
-  assert.equal(row.code, "default_model_unavailable");
+  const unreadyRow = (await doctor(missing, { fetchImpl })).labs.find((lab) => lab.instanceId === "antigravity");
+  assert.equal(unreadyRow.defaultModel, "gemini-4-neon");
+  assert.equal(unreadyRow.defaultAvailable, false);
+  assert.equal(unreadyRow.ready, false);
+  assert.equal(unreadyRow.code, "default_model_unavailable");
 });
 
 // KRA-10863: T3 0.1.11's two repairable managed-runtime messages get their own code and fix.
